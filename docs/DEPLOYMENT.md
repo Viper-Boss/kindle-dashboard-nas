@@ -78,3 +78,5 @@ GitHub 的 Security and regression checks 工作流每周及提交时执行测�
 Telegram 继续通过 SOCKS5 连接数据中心，已移除旧广告中转模式。升级前确认 USE_MIDDLE_PROXY 关闭且 AD_TAG 为空。连接链接请在登录后的管理页查看。
 
 主分支提交会检查 amd64 和 arm64 镜像。ARM64 作业完成扫描后保存三天的镜像归档和校验文件，部署时请核对提交号和 SHA-256。转发镜像仍需挂载同一提交的 mtproto 目录。
+
+两个 Python 运行镜像仅保留应用需要的运行库、CA 证书和时区数据，排查时使用 docker exec 容器名 python，不依赖容器中的 shell。SQLite 优先使用 Alpine 稳定分支修复包。架构镜像源尚未更新时，构建步骤会使用 Alpine 签名的 SQLite 3.55.0-r0。字体文件由单独构建阶段提供。
