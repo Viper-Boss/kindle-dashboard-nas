@@ -96,6 +96,85 @@ class WorkerInputTests(unittest.TestCase):
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         return module
 
+    def traffic_fixture(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        project = root/'project'
+        (project/'data').mkdir(parents=True)
+        (project/'.env').write_text('')
+        module = self.worker_module()
+        with patch.dict(os.environ):
+            worker = module.Worker(project, root/'private', maintenance)
+        return module, worker, project/'data/traffic.sqlite3'
+
+    def test_traffic_backup_executes_command_and_restores_live_wal(self):
+        import sqlite3
+        import subprocess
+        import traffic_stats
+        module, worker, db = self.traffic_fixture()
+        traffic_stats.TrafficStore(db)
+        stale = db.parent/'maintenance-traffic-backup.sqlite3'
+        stale.write_bytes(b'stale')
+        run = subprocess.run
+        def local(args, **kwargs):
+            self.assertEqual(args[:-1], ['docker','exec','kindle-dashboard','python','-c'])
+            # Run the real command with only the network collector replaced.
+            prelude = 'import traffic_stats; traffic_stats.collect_once = lambda: None\n'
+            return run([sys.executable, '-c', prelude + args[-1]], cwd=ROOT,
+                       env=dict(os.environ, TRAFFIC_DB=str(db)), **kwargs)
+        live = sqlite3.connect(db)
+        try:
+            live.execute("INSERT INTO daily VALUES('2026-01-01','local','proxy',123,456)")
+            live.commit()
+            self.assertTrue(Path(str(db)+'-wal').exists())
+            with patch.object(module.subprocess, 'run', side_effect=local):
+                worker.backup_traffic(worker.state)
+            live.execute('DELETE FROM daily')
+            live.commit()
+        finally:
+            live.close()
+        result = worker.state/'traffic.sqlite3'
+        self.assertEqual(result.stat().st_mode & 0o777, 0o600)
+        restored = sqlite3.connect(result)
+        try:
+            self.assertEqual(restored.execute('PRAGMA quick_check').fetchone(), ('ok',))
+            self.assertEqual(restored.execute('SELECT upload,download FROM daily').fetchall(), [(123,456)])
+        finally:
+            restored.close()
+        self.assertEqual(stale.read_bytes(), b'stale')
+
+    def test_traffic_backup_rejects_missing_corrupt_and_failed_snapshots(self):
+        import subprocess
+        module, worker, db = self.traffic_fixture()
+        db.write_bytes(b'existing')
+        for status, data in [(0,b''), (0,b'corrupt'), (1,b'partial'), (42,b'')]:
+            def fake(args, stdout, **kwargs):
+                stdout.write(data)
+                return subprocess.CompletedProcess(args, status)
+            with patch.object(module.subprocess, 'run', side_effect=fake):
+                with self.assertRaisesRegex(RuntimeError, '流量备份'):
+                    worker.backup_traffic(worker.state)
+            self.assertEqual(list(worker.state.iterdir()), [])
+        db.unlink()
+        with patch.object(module.subprocess, 'run', return_value=subprocess.CompletedProcess([],42)):
+            worker.backup_traffic(worker.state)
+        self.assertEqual(list(worker.state.iterdir()), [])
+
+    def test_traffic_backup_failure_blocks_upgrade_before_replacing_previous_rollback(self):
+        module, worker, db = self.traffic_fixture()
+        (worker.project/'proxy').mkdir()
+        worker.job = {'id':'a'*32}
+        previous = {'directory':str(worker.state/'backups/previous')}
+        worker.save_private('rollback.json', previous)
+        with (patch.object(worker,'backup_traffic',side_effect=RuntimeError('backup failed')),
+              patch.object(worker,'compose') as compose):
+            with self.assertRaisesRegex(RuntimeError, 'backup failed'):
+                worker.backup({})
+            compose.assert_not_called()
+        self.assertEqual(worker.private('rollback.json'), previous)
+        self.assertFalse((worker.state/'apply.json').exists())
+
     def test_source_archive_cannot_overwrite_runtime_secrets(self):
         module=self.worker_module()
         for name in ['.env','mtproto/config.py','proxy/config.yaml','data/traffic.sqlite3','../etc/passwd','/etc/passwd','.git/config']:

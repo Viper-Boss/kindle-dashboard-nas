@@ -30,6 +30,33 @@ CONTAINERS = {'kindle-dashboard':'kindle-dashboard','mtproto':'nas-mtproto','mih
 BLOCKED = {'.env','mtproto/config.py','proxy/config.yaml'}
 
 
+# Executed as Python source inside the dashboard. Only the SQLite snapshot goes
+# to stdout. No nested exec, shell quoting or shared, reusable backup pathname.
+TRAFFIC_SNAPSHOT = """
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+if importlib.util.find_spec('traffic_stats') is None:
+    if os.path.lexists(os.getenv('TRAFFIC_DB', '/data/traffic.sqlite3')):
+        raise RuntimeError('Traffic database exists but backup module is missing')
+    sys.exit(42)
+
+import traffic_stats
+if not traffic_stats.DB_PATH.is_file() or traffic_stats.DB_PATH.is_symlink():
+    raise RuntimeError('Missing or invalid traffic database')
+traffic_stats.collect_once()
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / 'snapshot.sqlite3'
+    traffic_stats.TrafficStore().backup(path)
+    with path.open('rb') as stream:
+        shutil.copyfileobj(stream, sys.stdout.buffer)
+"""
+
+
 def allowed_source(name):
     p=PurePosixPath(name)
     return (not p.is_absolute() and all(x not in ('..','.') for x in p.parts)
@@ -261,11 +288,46 @@ class Worker:
             fixable=[v for result in data.get('Results',[]) for v in result.get('Vulnerabilities',[]) if v.get('FixedVersion')]
             if fixable:raise RuntimeError(service+' 镜像仍有 '+str(len(fixable))+' 条可修补漏洞')
 
+    def backup_traffic(self, backup):
+        """Publish only a fresh, verified SQLite snapshot in the private rollback directory."""
+        fd, name = tempfile.mkstemp(dir=backup, prefix='.traffic-')
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, 'wb') as output:
+                # FnOS can inherit a restrictive default ACL even for mkstemp.
+                os.fchmod(output.fileno(), 0o600)
+                result = subprocess.run(
+                    ['docker', 'exec', 'kindle-dashboard', 'python', '-c', TRAFFIC_SNAPSHOT],
+                    stdout=output, stderr=subprocess.PIPE, timeout=120)
+                if result.returncode == 42 and not os.path.lexists(self.project/'data/traffic.sqlite3'):
+                    self.log('此旧版本没有流量统计模块，也没有历史数据库，跳过流量快照。\n')
+                    return
+                if result.returncode:
+                    raise RuntimeError(f'流量备份命令失败（退出码 {result.returncode}），升级已停止')
+                output.flush()
+                os.fsync(output.fileno())
+            # Open only the copied file, never a WAL or sidecar from the shared volume.
+            db = sqlite3.connect(tmp.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)
+            try:
+                db.execute('PRAGMA trusted_schema=OFF')
+                if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                    raise ValueError('流量快照完整性检查失败')
+                db.execute('SELECT day,client,service,upload,download FROM daily LIMIT 1')
+            finally:
+                db.close()
+            tmp.replace(backup/'traffic.sqlite3')
+            self.log('流量历史已在线备份，SQLite 完整性检查通过。\n')
+        except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError) as error:
+            raise RuntimeError(f'流量备份或校验失败（{type(error).__name__}），升级已停止') from error
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def backup(self, manifest):
         self.stage('保存回退版本与配置')
         root = self.state / 'backups'
         root.mkdir(mode=0o700, exist_ok=True)
         backup = Path(tempfile.mkdtemp(prefix='release-', dir=root))
+        backup.chmod(0o700)
         old=self.private('current.json',{})
         for name in manifest:
             previous=read_source(self.project,name)
@@ -273,21 +335,7 @@ class Worker:
                 dst=backup/'source'/name;dst.parent.mkdir(parents=True,exist_ok=True);dst.write_bytes(previous[0]);dst.chmod(previous[1])
         shutil.copytree(self.project/'proxy',backup/'proxy',symlinks=True,ignore=shutil.ignore_patterns('backups'))
         shutil.copy2(self.project/'.env',backup/'runtime.env')
-        try:self.run(['docker','exec','kindle-dashboard','python','-c',
-                      'import importlib.util; m=importlib.util.find_spec("traffic_stats"); exec("import traffic_stats;traffic_stats.collect_once();traffic_stats.TrafficStore().backup(\"/data/maintenance-traffic-backup.sqlite3\")") if m else None'])
-        except Exception:self.log('旧版本尚未提供流量备份接口，继续保留现有数据目录。\n')
-        db=self.project/'data/maintenance-traffic-backup.sqlite3'
-        if db.exists():
-            directory,name=source_directory(self.project,'data/maintenance-traffic-backup.sqlite3')
-            try:
-                fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
-                with os.fdopen(fd,'rb') as stream,open(backup/'traffic.sqlite3','wb') as target:
-                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):raise ValueError('统计备份不是普通文件')
-                    shutil.copyfileobj(stream,target)
-            finally:os.close(directory)
-            directory,name=source_directory(self.project,'data/maintenance-traffic-backup.sqlite3')
-            try:os.unlink(name,dir_fd=directory)
-            finally:os.close(directory)
+        self.backup_traffic(backup)
         objects=json.loads(subprocess.check_output(['docker','inspect',*CONTAINERS.values()],text=True))
         override={'services':{}}
         for service,container in CONTAINERS.items():

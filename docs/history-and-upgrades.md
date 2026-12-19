@@ -6,6 +6,10 @@
 
 通用代理的 URLTest 组及其引用的 provider health-check 都设为 interval: 3600、lazy: false、timeout: 5000、expected-status: 204；tolerance: 0。空闲时也会测试，结果更新后按可用节点延迟选路。已经建立的连接不会为此强制断开。Telegram、WhatsApp 独立 Selector 继续保持已验证的固定线路。
 
+## 通用代理自动选择
+
+在通用代理的“数据屏代理”组选择“自动选择”后，Mihomo 每 3600 秒主动测试订阅节点，即使空闲也测速。以返回 HTTP 204 的可用节点为候选，切换容差为 0 毫秒。新连接使用当前最低延迟节点。手动选择具体节点会让通用代理退出自动选择。Telegram 和 WhatsApp 的独立出口及服务检测不随这个操作改变。
+
 ## 流量统计
 
 - 按 Asia/Shanghai 自然日统计上传和下载；支持按日、按月、按年和客户端筛选，客户端备注、趋势及客户端 CSV 导出。
@@ -29,6 +33,8 @@ sudo python3 scripts/install-maintenance.py --project "$PWD" --current-commit <�
 「组件升级」显示后台、Mihomo、Python、Pillow、PyCryptodome、PySocks 的实际版本。手动检查读取固定仓库 Viper-Boss/kindle-dashboard-nas 的 main；升级该仓库锁定的组件组合，不会用不兼容的官方 latest 覆盖定制内核。
 
 自动同步默认启用，每小时检查 main。仅部署对应提交的 security.yml 成功且已出现的 CodeQL 任务全部成功的版本。先下载并逐文件核对 Git blob，拉取锁定基础镜像，构建三个候选镜像，验证配置、程序导入与 Kindle 图像渲染，并用 Trivy 检查可修补漏洞。检查失败保持正式版本；应用阶段失败自动恢复上一版源码和镜像。升级会短暂重建代理，客户端需重连。
+
+每次组件升级前，维护程序在后台容器内采集流量并通过 SQLite 在线备份接口生成快照。快照直接传入私有回退目录，经过完整性和流量表校验后才保存为 traffic.sqlite3。命令失败、超时或快照异常都会中止升级并保留上次回退记录。只有旧版本同时缺少统计模块和数据库时才跳过。这个步骤不单独按小时执行。
 
 升级前备份源码、私有配置、SQLite 和镜像引用；部署保留现有 .env、订阅、密钥、代理配置及流量历史。手动回退保留当前历史数据并暂停自动同步，避免马上再次升级。重新开启可在页面操作。日志仅管理员可读，不接受任意命令、地址或文件路径。
 

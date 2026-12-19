@@ -113,6 +113,25 @@ class ProxyAdminTests(unittest.TestCase):
         self.assertEqual(info['publicHost'], 'tg.example.net')
 
     @unittest.skipIf(yaml is None, 'PyYAML not installed')
+    def test_general_hourly_selection_is_independent_of_service_routes(self):
+        import app
+        cfg = yaml.safe_load(pa.managed_config(app.mihomo_subscription_config('https://example.com/sub')))
+        groups = {g['name']: g for g in cfg['proxy-groups']}
+        auto = groups['自动选择']
+        self.assertEqual((auto['type'], auto['interval'], auto['lazy'], auto['tolerance']),
+                         ('url-test', 3600, False, 0))
+        self.assertEqual(groups['数据屏代理']['proxies'][0], '自动选择')
+        self.assertTrue(cfg['profile']['store-selected'])
+        self.assertEqual(cfg['rules'][-1], 'MATCH,数据屏代理')
+        for name in ('Telegram代理', 'WhatsApp代理'):
+            self.assertEqual(groups[name]['type'], 'select')
+        with patch.object(pa, 'api') as api:
+            api.return_value = {'type': 'Selector', 'all': ['自动选择','A']}
+            pa.action({'action': 'select', 'group': '数据屏代理', 'node': '自动选择'})
+            writes = [c.args for c in api.call_args_list if len(c.args) > 1]
+            self.assertEqual(writes, [('/proxies/'+pa.quoted('数据屏代理'),'PUT',{'name':'自动选择'})])
+
+    @unittest.skipIf(yaml is None, 'PyYAML not installed')
     def test_add_telegram_group_to_existing_config(self):
         import app
         base = app.mihomo_subscription_config('https://example.com/sub').replace('  - name: Telegram代理', '  - name: Unused', 1)
