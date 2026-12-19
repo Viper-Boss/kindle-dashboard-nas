@@ -224,7 +224,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(self.live_writes(), [(sw.GROUPS['whatsapp'], 'A')])
         self.assertEqual(self.core.deleted, [])
 
-    def test_prepare_config_is_idempotent_and_preserves_ports_rules_and_secret(self):
+    def test_prepare_config_is_idempotent_and_preserves_ports_and_rules_without_credentials(self):
         import yaml
         root = Path(self.temp.name)
         (root / 'controller.secret').write_text('test-only-controller')
@@ -237,10 +237,11 @@ class WatchdogTests(unittest.TestCase):
             data = yaml.safe_load(text)
         self.assertEqual(data['rules'], original['rules'])
         self.assertEqual(data['port'], original['port'])
-        self.assertEqual(data['secret'], original['secret'])
+        self.assertNotIn('secret', data)
+        self.assertNotIn('test-only-controller', text)
         listener = data['listeners'][0]
         self.assertEqual(listener['proxy'], sw.PROBE_GROUP)
-        self.assertTrue(listener['users'][0]['password'])
+        self.assertNotIn('users', listener)
         self.assertTrue(data['proxy-groups'][-1]['hidden'])
 
 

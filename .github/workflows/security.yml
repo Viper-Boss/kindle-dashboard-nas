@@ -23,7 +23,17 @@ jobs:
       - name: Audit both runtime manifests
         run: python -m pip_audit --strict --no-deps --disable-pip -r requirements.txt -r mtproto/requirements.txt
   images:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+            trivy_arch: 64bit
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            trivy_arch: ARM64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build fresh images
@@ -42,11 +52,12 @@ jobs:
       - name: Install checksum-verified Trivy
         env:
           VERSION: '0.76.1'
+          ARCH: ${{ matrix.trivy_arch }}
         run: |
-          curl --fail --location --retry 3 -O "https://github.com/aquasecurity/trivy/releases/download/v${VERSION}/trivy_${VERSION}_Linux-64bit.tar.gz"
+          curl --fail --location --retry 3 -O "https://github.com/aquasecurity/trivy/releases/download/v${VERSION}/trivy_${VERSION}_Linux-${ARCH}.tar.gz"
           curl --fail --location --retry 3 -O "https://github.com/aquasecurity/trivy/releases/download/v${VERSION}/trivy_${VERSION}_checksums.txt"
-          grep " trivy_${VERSION}_Linux-64bit.tar.gz$" "trivy_${VERSION}_checksums.txt" | sha256sum --check
-          tar -xzf "trivy_${VERSION}_Linux-64bit.tar.gz" trivy
+          grep " trivy_${VERSION}_Linux-${ARCH}.tar.gz$" "trivy_${VERSION}_checksums.txt" | sha256sum --check
+          tar -xzf "trivy_${VERSION}_Linux-${ARCH}.tar.gz" trivy
       - name: Scan runtime images and fail on vulnerabilities with available fixes
         run: |
           set -euo pipefail
@@ -61,6 +72,22 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: runtime-image-security-reports
+          name: runtime-image-security-reports-${{ matrix.arch }}
           path: security-reports/
           if-no-files-found: ignore
+      - name: Package verified NAS runtime images
+        if: matrix.arch == 'arm64' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          docker save kindle-dashboard:security nas-mtproto:security nas-mihomo:security | gzip -1 > kindle-arm64.tar.gz
+          sha256sum kindle-arm64.tar.gz > kindle-arm64.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.arch == 'arm64' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        with:
+          name: kindle-arm64-${{ github.sha }}
+          path: |
+            kindle-arm64.tar.gz
+            kindle-arm64.sha256
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error

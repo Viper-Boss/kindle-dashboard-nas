@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.request
@@ -105,7 +106,15 @@ class Worker:
 
     def save_private(self, name, data):
         p=self.state/name;p.parent.mkdir(parents=True,exist_ok=True)
-        tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2));tmp.chmod(0o600);tmp.replace(p)
+        fd, tmp = tempfile.mkstemp(dir=p.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, p)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
     def heartbeat(self):
         while not self.stop.is_set():
@@ -254,7 +263,9 @@ class Worker:
 
     def backup(self, manifest):
         self.stage('保存回退版本与配置')
-        backup=self.state/'backups'/self.job['id'];backup.mkdir(parents=True)
+        root = self.state / 'backups'
+        root.mkdir(mode=0o700, exist_ok=True)
+        backup = Path(tempfile.mkdtemp(prefix='release-', dir=root))
         old=self.private('current.json',{})
         for name in manifest:
             previous=read_source(self.project,name)
@@ -358,6 +369,12 @@ class Worker:
                 if p.is_file():
                     name=p.relative_to(backup/'source').as_posix()
                     write_source(self.project,name,p.read_bytes(),stat.S_IMODE(p.stat().st_mode))
+            # A pre-security.5 core requires its original controller configuration.
+            legacy = read_source(backup/'source', 'proxy_admin.py')
+            if legacy and b'def write_config(' not in legacy[0]:
+                previous = read_source(backup, 'proxy/config.yaml')
+                if previous:
+                    write_source(self.project, 'proxy/config.yaml', previous[0], 0o600)
             self.compose('up','-d','--no-build','--force-recreate',extra=backup/'images.json')
             self.health()
             current=json.loads((backup/'release.json').read_text());self.save_private('current.json',current)
@@ -377,8 +394,8 @@ class Worker:
         self.stage('下载并逐文件校验源码')
         source,manifest=self.fetch_source(release,workspace)
         images=self.build(source,release);self.validate(source,images,workspace)
-        selected=self.selectors();backup=self.backup(manifest)
-        self.save_private('apply.json',{'pending':True,'backup':str(backup)})
+        selected=self.selectors();self.backup(manifest)
+        self.save_private('apply.json',{'pending':True})
         try:
             self.stage('应用新版本，重建服务')
             self.install_source(source,manifest)

@@ -2,18 +2,13 @@
 
 Fast and simple to setup MTProto proxy written in Python.
 
-## Starting Up ##
-    
-1. `git clone -b stable https://github.com/alexbers/mtprotoproxy.git; cd mtprotoproxy`
-2. *(optional, recommended)* edit *config.py*, set **PORT**, **USERS** and **AD_TAG**
-3. `docker-compose up -d` (or just `python3 mtprotoproxy.py` if you don't like Docker)
-4. *(optional, get a link to share the proxy)* `docker-compose logs`
+## Kindle NAS build
 
-![Demo](https://alexbers.com/mtprotoproxy/install_demo_v2.gif)
-
-## Channel Advertising ##
-
-To advertise a channel get a tag from **@MTProxybot** and put it to *config.py*.
+Use the project-root Compose file and scripts/bootstrap.py. Configure PORT and USERS
+in the private config.py. Obtain links from the authenticated dashboard.
+The NAS relay supports direct Telegram data-center connections via Mihomo SOCKS5.
+Legacy advertising, middle-proxy handshakes and link export to logs or metrics
+are removed. Leave USE_MIDDLE_PROXY false and AD_TAG empty.
 
 ## Performance ##
 

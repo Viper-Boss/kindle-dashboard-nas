@@ -8,10 +8,8 @@ import collections
 import time
 import datetime
 import hmac
-import base64
 import hashlib
 import random
-import binascii
 import sys
 import re
 import runpy
@@ -33,30 +31,6 @@ TG_DATACENTERS_V6 = [
     "2001:67c:04e8:f004::a", "2001:b28:f23f:f005::a"
 ]
 
-# This list will be updated in the runtime
-TG_MIDDLE_PROXIES_V4 = {
-    1: [("149.154.175.50", 8888)], -1: [("149.154.175.50", 8888)],
-    2: [("149.154.161.144", 8888)], -2: [("149.154.161.144", 8888)],
-    3: [("149.154.175.100", 8888)], -3: [("149.154.175.100", 8888)],
-    4: [("91.108.4.136", 8888)], -4: [("149.154.165.109", 8888)],
-    5: [("91.108.56.183", 8888)], -5: [("91.108.56.183", 8888)]
-}
-
-TG_MIDDLE_PROXIES_V6 = {
-    1: [("2001:b28:f23d:f001::d", 8888)], -1: [("2001:b28:f23d:f001::d", 8888)],
-    2: [("2001:67c:04e8:f002::d", 80)], -2: [("2001:67c:04e8:f002::d", 80)],
-    3: [("2001:b28:f23d:f003::d", 8888)], -3: [("2001:b28:f23d:f003::d", 8888)],
-    4: [("2001:67c:04e8:f004::d", 8888)], -4: [("2001:67c:04e8:f004::d", 8888)],
-    5: [("2001:b28:f23f:f005::d", 8888)], -5: [("2001:b28:f23f:f005::d", 8888)]
-}
-
-PROXY_SECRET = bytes.fromhex(
-    "c4f9faca9678e6bb48ad6c7e2ce5c0d24430645d554addeb55419e034da62721" +
-    "d046eaab6e52ab14a95a443ecfb3463e79a05a66612adf9caeda8be9a80da698" +
-    "6fb0a6ff387af84d88ef3a6413713e5c3377f6e1a3d47d99f5e0c56eece8f05c" +
-    "54c490b079e31bef82ff0ee8f2b0a32756d249c5f21269816cb7061b265db212"
-)
-
 SKIP_LEN = 8
 PREKEY_LEN = 32
 KEY_LEN = 32
@@ -71,26 +45,17 @@ PROTO_TAG_ABRIDGED = b"\xef\xef\xef\xef"
 PROTO_TAG_INTERMEDIATE = b"\xee\xee\xee\xee"
 PROTO_TAG_SECURE = b"\xdd\xdd\xdd\xdd"
 
-CBC_PADDING = 16
-PADDING_FILLER = b"\x04\x00\x00\x00"
-
-MIN_MSG_LEN = 12
-MAX_MSG_LEN = 2 ** 24
-
 STAT_DURATION_BUCKETS = [0.1, 0.5, 1, 2, 5, 15, 60, 300, 600, 1800, 2**31 - 1]
 
 my_ip_info = {"ipv4": None, "ipv6": None}
 used_handshakes = collections.OrderedDict()
 client_ips = collections.OrderedDict()
 last_client_ips = {}
-disable_middle_proxy = False
-is_time_skewed = False
 fake_cert_len = random.randrange(1024, 4096)
 mask_host_cached_ip = None
 last_clients_with_time_skew = {}
 last_clients_with_same_handshake = collections.Counter()
 proxy_start_time = 0
-proxy_links = []
 
 stats = collections.Counter()
 user_stats = collections.defaultdict(collections.Counter)
@@ -123,24 +88,14 @@ def init_config():
 
     conf_dict.setdefault("PORT", 3256)
     conf_dict.setdefault("USERS", {"tg":  "00000000000000000000000000000000"})
-    conf_dict["AD_TAG"] = bytes.fromhex(conf_dict.get("AD_TAG", ""))
+    if conf_dict.get("USE_MIDDLE_PROXY") or conf_dict.get("AD_TAG"):
+        raise ValueError("Legacy middle proxy / advertising mode is no longer supported")
 
     for user, secret in conf_dict["USERS"].items():
         if not re.fullmatch("[0-9a-fA-F]{32}", secret):
-            fixed_secret = re.sub(r"[^0-9a-fA-F]", "", secret).zfill(32)[:32]
+            raise ValueError("Expected a 32-character hex secret for user %s" % user)
 
-            print_err("Bad secret for user %s, should be 32 hex chars, got %s. " % (user, secret))
-            print_err("Changing it to %s" % fixed_secret)
-
-            conf_dict["USERS"][user] = fixed_secret
-
-    # load advanced settings
-
-    # use middle proxy, necessary to show ad
-    conf_dict.setdefault("USE_MIDDLE_PROXY", len(conf_dict["AD_TAG"]) == 16)
-
-    # if IPv6 available, use it by default, IPv6 with middle proxies is unstable now
-    conf_dict.setdefault("PREFER_IPV6", socket.has_ipv6 and not conf_dict["USE_MIDDLE_PROXY"])
+    conf_dict.setdefault("PREFER_IPV6", socket.has_ipv6)
 
     # disables tg->client traffic reencryption, faster but less secure
     conf_dict.setdefault("FAST_MODE", True)
@@ -207,10 +162,6 @@ def init_config():
     conf_dict.setdefault("SOCKS5_USER", None)
     conf_dict.setdefault("SOCKS5_PASS", None)
 
-    if conf_dict["SOCKS5_HOST"] and conf_dict["SOCKS5_PORT"]:
-        # Disable the middle proxy if using socks, they are not compatible
-        conf_dict["USE_MIDDLE_PROXY"] = False
-
     # user tcp connection limits, the mapping from name to the integer limit
     # one client can create many tcp connections, up to 8
     conf_dict.setdefault("USER_MAX_TCP_CONNS", {})
@@ -235,12 +186,6 @@ def init_config():
 
     # delay in seconds between stats printing
     conf_dict.setdefault("STATS_PRINT_PERIOD", 600)
-
-    # delay in seconds between middle proxy info updates
-    conf_dict.setdefault("PROXY_INFO_UPDATE_PERIOD", 24*60*60)
-
-    # delay in seconds between time getting, zero means disabled
-    conf_dict.setdefault("GET_TIME_PERIOD", 10*60)
 
     # delay in seconds between getting the length of certificate on the mask host
     conf_dict.setdefault("GET_CERT_LEN_PERIOD", random.randrange(4*60*60, 6*60*60))
@@ -287,9 +232,6 @@ def init_config():
 
     # prometheus scrapers whitelist
     conf_dict.setdefault("METRICS_WHITELIST", ["127.0.0.1", "::1"])
-
-    # export proxy link to prometheus
-    conf_dict.setdefault("METRICS_EXPORT_LINKS", False)
 
     # default prefix for metrics
     conf_dict.setdefault("METRICS_PREFIX", "mtprotoproxy_")
@@ -705,274 +647,6 @@ class CryptoWrappedStreamWriter(LayeredStreamWriterBase):
         return self.upstream.write(q)
 
 
-class MTProtoFrameStreamReader(LayeredStreamReaderBase):
-    __slots__ = ('seq_no', )
-
-    def __init__(self, upstream, seq_no=0):
-        self.upstream = upstream
-        self.seq_no = seq_no
-
-    async def read(self, buf_size):
-        msg_len_bytes = await self.upstream.readexactly(4)
-        msg_len = int.from_bytes(msg_len_bytes, "little")
-        # skip paddings
-        while msg_len == 4:
-            msg_len_bytes = await self.upstream.readexactly(4)
-            msg_len = int.from_bytes(msg_len_bytes, "little")
-
-        len_is_bad = (msg_len % len(PADDING_FILLER) != 0)
-        if not MIN_MSG_LEN <= msg_len <= MAX_MSG_LEN or len_is_bad:
-            print_err("msg_len is bad, closing connection", msg_len)
-            return b""
-
-        msg_seq_bytes = await self.upstream.readexactly(4)
-        msg_seq = int.from_bytes(msg_seq_bytes, "little", signed=True)
-        if msg_seq != self.seq_no:
-            print_err("unexpected seq_no")
-            return b""
-
-        self.seq_no += 1
-
-        data = await self.upstream.readexactly(msg_len - 4 - 4 - 4)
-        checksum_bytes = await self.upstream.readexactly(4)
-        checksum = int.from_bytes(checksum_bytes, "little")
-
-        computed_checksum = binascii.crc32(msg_len_bytes + msg_seq_bytes + data)
-        if computed_checksum != checksum:
-            return b""
-        return data
-
-
-class MTProtoFrameStreamWriter(LayeredStreamWriterBase):
-    __slots__ = ('seq_no', )
-
-    def __init__(self, upstream, seq_no=0):
-        self.upstream = upstream
-        self.seq_no = seq_no
-
-    def write(self, msg, extra={}):
-        len_bytes = int.to_bytes(len(msg) + 4 + 4 + 4, 4, "little")
-        seq_bytes = int.to_bytes(self.seq_no, 4, "little", signed=True)
-        self.seq_no += 1
-
-        msg_without_checksum = len_bytes + seq_bytes + msg
-        checksum = int.to_bytes(binascii.crc32(msg_without_checksum), 4, "little")
-
-        full_msg = msg_without_checksum + checksum
-        padding = PADDING_FILLER * ((-len(full_msg) % CBC_PADDING) // len(PADDING_FILLER))
-
-        return self.upstream.write(full_msg + padding)
-
-
-class MTProtoCompactFrameStreamReader(LayeredStreamReaderBase):
-    __slots__ = ()
-
-    async def read(self, buf_size):
-        msg_len_bytes = await self.upstream.readexactly(1)
-        msg_len = int.from_bytes(msg_len_bytes, "little")
-
-        extra = {"QUICKACK_FLAG": False}
-        if msg_len >= 0x80:
-            extra["QUICKACK_FLAG"] = True
-            msg_len -= 0x80
-
-        if msg_len == 0x7f:
-            msg_len_bytes = await self.upstream.readexactly(3)
-            msg_len = int.from_bytes(msg_len_bytes, "little")
-
-        msg_len *= 4
-
-        data = await self.upstream.readexactly(msg_len)
-
-        return data, extra
-
-
-class MTProtoCompactFrameStreamWriter(LayeredStreamWriterBase):
-    __slots__ = ()
-
-    def write(self, data, extra={}):
-        SMALL_PKT_BORDER = 0x7f
-        LARGE_PKT_BORDER = 256 ** 3
-
-        if len(data) % 4 != 0:
-            print_err("BUG: MTProtoFrameStreamWriter attempted to send msg with len", len(data))
-            return 0
-
-        if extra.get("SIMPLE_ACK"):
-            return self.upstream.write(data[::-1])
-
-        len_div_four = len(data) // 4
-
-        if len_div_four < SMALL_PKT_BORDER:
-            return self.upstream.write(bytes([len_div_four]) + data)
-        elif len_div_four < LARGE_PKT_BORDER:
-            return self.upstream.write(b'\x7f' + int.to_bytes(len_div_four, 3, 'little') + data)
-        else:
-            print_err("Attempted to send too large pkt len =", len(data))
-            return 0
-
-
-class MTProtoIntermediateFrameStreamReader(LayeredStreamReaderBase):
-    __slots__ = ()
-
-    async def read(self, buf_size):
-        msg_len_bytes = await self.upstream.readexactly(4)
-        msg_len = int.from_bytes(msg_len_bytes, "little")
-
-        extra = {}
-        if msg_len > 0x80000000:
-            extra["QUICKACK_FLAG"] = True
-            msg_len -= 0x80000000
-
-        data = await self.upstream.readexactly(msg_len)
-        return data, extra
-
-
-class MTProtoIntermediateFrameStreamWriter(LayeredStreamWriterBase):
-    __slots__ = ()
-
-    def write(self, data, extra={}):
-        if extra.get("SIMPLE_ACK"):
-            return self.upstream.write(data)
-        else:
-            return self.upstream.write(int.to_bytes(len(data), 4, 'little') + data)
-
-
-class MTProtoSecureIntermediateFrameStreamReader(LayeredStreamReaderBase):
-    __slots__ = ()
-
-    async def read(self, buf_size):
-        msg_len_bytes = await self.upstream.readexactly(4)
-        msg_len = int.from_bytes(msg_len_bytes, "little")
-
-        extra = {}
-        if msg_len > 0x80000000:
-            extra["QUICKACK_FLAG"] = True
-            msg_len -= 0x80000000
-
-        data = await self.upstream.readexactly(msg_len)
-
-        if msg_len % 4 != 0:
-            cut_border = msg_len - (msg_len % 4)
-            data = data[:cut_border]
-
-        return data, extra
-
-
-class MTProtoSecureIntermediateFrameStreamWriter(LayeredStreamWriterBase):
-    __slots__ = ()
-
-    def write(self, data, extra={}):
-        MAX_PADDING_LEN = 4
-        if extra.get("SIMPLE_ACK"):
-            # TODO: make this unpredictable
-            return self.upstream.write(data)
-        else:
-            padding_len = myrandom.randrange(MAX_PADDING_LEN)
-            padding = myrandom.getrandbytes(padding_len)
-            padded_data_len_bytes = int.to_bytes(len(data) + padding_len, 4, 'little')
-            return self.upstream.write(padded_data_len_bytes + data + padding)
-
-
-class ProxyReqStreamReader(LayeredStreamReaderBase):
-    __slots__ = ()
-
-    async def read(self, msg):
-        RPC_PROXY_ANS = b"\x0d\xda\x03\x44"
-        RPC_CLOSE_EXT = b"\xa2\x34\xb6\x5e"
-        RPC_SIMPLE_ACK = b"\x9b\x40\xac\x3b"
-        RPC_UNKNOWN = b'\xdf\xa2\x30\x57'
-
-        data = await self.upstream.read(1)
-
-        if len(data) < 4:
-            return b""
-
-        ans_type = data[:4]
-        if ans_type == RPC_CLOSE_EXT:
-            return b""
-
-        if ans_type == RPC_PROXY_ANS:
-            ans_flags, conn_id, conn_data = data[4:8], data[8:16], data[16:]
-            return conn_data
-
-        if ans_type == RPC_SIMPLE_ACK:
-            conn_id, confirm = data[4:12], data[12:16]
-            return confirm, {"SIMPLE_ACK": True}
-
-        if ans_type == RPC_UNKNOWN:
-            return b"", {"SKIP_SEND": True}
-
-        print_err("unknown rpc ans type:", ans_type)
-        return b"", {"SKIP_SEND": True}
-
-
-class ProxyReqStreamWriter(LayeredStreamWriterBase):
-    __slots__ = ('remote_ip_port', 'our_ip_port', 'out_conn_id', 'proto_tag')
-
-    def __init__(self, upstream, cl_ip, cl_port, my_ip, my_port, proto_tag):
-        self.upstream = upstream
-
-        if ":" not in cl_ip:
-            self.remote_ip_port = b"\x00" * 10 + b"\xff\xff"
-            self.remote_ip_port += socket.inet_pton(socket.AF_INET, cl_ip)
-        else:
-            self.remote_ip_port = socket.inet_pton(socket.AF_INET6, cl_ip)
-        self.remote_ip_port += int.to_bytes(cl_port, 4, "little")
-
-        if ":" not in my_ip:
-            self.our_ip_port = b"\x00" * 10 + b"\xff\xff"
-            self.our_ip_port += socket.inet_pton(socket.AF_INET, my_ip)
-        else:
-            self.our_ip_port = socket.inet_pton(socket.AF_INET6, my_ip)
-        self.our_ip_port += int.to_bytes(my_port, 4, "little")
-        self.out_conn_id = myrandom.getrandbytes(8)
-
-        self.proto_tag = proto_tag
-
-    def write(self, msg, extra={}):
-        RPC_PROXY_REQ = b"\xee\xf1\xce\x36"
-        EXTRA_SIZE = b"\x18\x00\x00\x00"
-        PROXY_TAG = b"\xae\x26\x1e\xdb"
-        FOUR_BYTES_ALIGNER = b"\x00\x00\x00"
-
-        FLAG_NOT_ENCRYPTED = 0x2
-        FLAG_HAS_AD_TAG = 0x8
-        FLAG_MAGIC = 0x1000
-        FLAG_EXTMODE2 = 0x20000
-        FLAG_PAD = 0x8000000
-        FLAG_INTERMEDIATE = 0x20000000
-        FLAG_ABRIDGED = 0x40000000
-        FLAG_QUICKACK = 0x80000000
-
-        if len(msg) % 4 != 0:
-            print_err("BUG: attempted to send msg with len %d" % len(msg))
-            return 0
-
-        flags = FLAG_HAS_AD_TAG | FLAG_MAGIC | FLAG_EXTMODE2
-
-        if self.proto_tag == PROTO_TAG_ABRIDGED:
-            flags |= FLAG_ABRIDGED
-        elif self.proto_tag == PROTO_TAG_INTERMEDIATE:
-            flags |= FLAG_INTERMEDIATE
-        elif self.proto_tag == PROTO_TAG_SECURE:
-            flags |= FLAG_INTERMEDIATE | FLAG_PAD
-
-        if extra.get("QUICKACK_FLAG"):
-            flags |= FLAG_QUICKACK
-
-        if msg.startswith(b"\x00" * 8):
-            flags |= FLAG_NOT_ENCRYPTED
-
-        full_msg = bytearray()
-        full_msg += RPC_PROXY_REQ + int.to_bytes(flags, 4, "little") + self.out_conn_id
-        full_msg += self.remote_ip_port + self.our_ip_port + EXTRA_SIZE + PROXY_TAG
-        full_msg += bytes([len(config.AD_TAG)]) + config.AD_TAG + FOUR_BYTES_ALIGNER
-        full_msg += msg
-
-        return self.upstream.write(full_msg)
-
-
 def try_setsockopt(sock, level, option, value):
     try:
         sock.setsockopt(level, option, value)
@@ -1147,7 +821,7 @@ async def handle_fake_tls_handshake(handshake, reader, writer, peer):
 
         # some clients fail to read unix time and send the time since boot instead
         client_time_is_small = timestamp < 60*60*24*1000
-        accept_bad_time = config.IGNORE_TIME_SKEW or is_time_skewed or client_time_is_small
+        accept_bad_time = config.IGNORE_TIME_SKEW or client_time_is_small
 
         if not client_time_is_ok and not accept_bad_time:
             last_clients_with_time_skew[peer[0]] = (time.time() - timestamp) // 60
@@ -1420,170 +1094,6 @@ async def do_direct_handshake(proto_tag, dc_idx, dec_key_and_iv=None):
     return reader_tgt, writer_tgt
 
 
-def get_middleproxy_aes_key_and_iv(nonce_srv, nonce_clt, clt_ts, srv_ip, clt_port, purpose,
-                                   clt_ip, srv_port, middleproxy_secret, clt_ipv6=None,
-                                   srv_ipv6=None):
-    EMPTY_IP = b"\x00\x00\x00\x00"
-
-    if not clt_ip or not srv_ip:
-        clt_ip = EMPTY_IP
-        srv_ip = EMPTY_IP
-
-    s = bytearray()
-    s += nonce_srv + nonce_clt + clt_ts + srv_ip + clt_port + purpose + clt_ip + srv_port
-    s += middleproxy_secret + nonce_srv
-
-    if clt_ipv6 and srv_ipv6:
-        s += clt_ipv6 + srv_ipv6
-
-    s += nonce_clt
-
-    md5_sum = hashlib.md5(s[1:]).digest()
-    sha1_sum = hashlib.sha1(s).digest()
-
-    key = md5_sum[:12] + sha1_sum
-    iv = hashlib.md5(s[2:]).digest()
-    return key, iv
-
-
-async def middleproxy_handshake(host, port, reader_tgt, writer_tgt):
-    """ The most logic of middleproxy handshake, launched in pool """
-    START_SEQ_NO = -2
-    NONCE_LEN = 16
-
-    RPC_HANDSHAKE = b"\xf5\xee\x82\x76"
-    RPC_NONCE = b"\xaa\x87\xcb\x7a"
-    # pass as consts to simplify code
-    RPC_FLAGS = b"\x00\x00\x00\x00"
-    CRYPTO_AES = b"\x01\x00\x00\x00"
-
-    RPC_NONCE_ANS_LEN = 32
-    RPC_HANDSHAKE_ANS_LEN = 32
-
-    writer_tgt = MTProtoFrameStreamWriter(writer_tgt, START_SEQ_NO)
-    key_selector = PROXY_SECRET[:4]
-    crypto_ts = int.to_bytes(int(time.time()) % (256**4), 4, "little")
-
-    nonce = myrandom.getrandbytes(NONCE_LEN)
-
-    msg = RPC_NONCE + key_selector + CRYPTO_AES + crypto_ts + nonce
-
-    writer_tgt.write(msg)
-    await writer_tgt.drain()
-
-    reader_tgt = MTProtoFrameStreamReader(reader_tgt, START_SEQ_NO)
-    ans = await reader_tgt.read(get_to_clt_bufsize())
-
-    if len(ans) != RPC_NONCE_ANS_LEN:
-        raise ConnectionAbortedError("bad rpc answer length")
-
-    rpc_type, rpc_key_selector, rpc_schema, rpc_crypto_ts, rpc_nonce = (
-        ans[:4], ans[4:8], ans[8:12], ans[12:16], ans[16:32]
-    )
-
-    if rpc_type != RPC_NONCE or rpc_key_selector != key_selector or rpc_schema != CRYPTO_AES:
-        raise ConnectionAbortedError("bad rpc answer")
-
-    # get keys
-    tg_ip, tg_port = writer_tgt.upstream.get_extra_info('peername')[:2]
-    my_ip, my_port = writer_tgt.upstream.get_extra_info('sockname')[:2]
-
-    use_ipv6_tg = (":" in tg_ip)
-
-    if not use_ipv6_tg:
-        if my_ip_info["ipv4"]:
-            # prefer global ip settings to work behind NAT
-            my_ip = my_ip_info["ipv4"]
-
-        tg_ip_bytes = socket.inet_pton(socket.AF_INET, tg_ip)[::-1]
-        my_ip_bytes = socket.inet_pton(socket.AF_INET, my_ip)[::-1]
-
-        tg_ipv6_bytes = None
-        my_ipv6_bytes = None
-    else:
-        if my_ip_info["ipv6"]:
-            my_ip = my_ip_info["ipv6"]
-
-        tg_ip_bytes = None
-        my_ip_bytes = None
-
-        tg_ipv6_bytes = socket.inet_pton(socket.AF_INET6, tg_ip)
-        my_ipv6_bytes = socket.inet_pton(socket.AF_INET6, my_ip)
-
-    tg_port_bytes = int.to_bytes(tg_port, 2, "little")
-    my_port_bytes = int.to_bytes(my_port, 2, "little")
-
-    enc_key, enc_iv = get_middleproxy_aes_key_and_iv(
-        nonce_srv=rpc_nonce, nonce_clt=nonce, clt_ts=crypto_ts, srv_ip=tg_ip_bytes,
-        clt_port=my_port_bytes, purpose=b"CLIENT", clt_ip=my_ip_bytes, srv_port=tg_port_bytes,
-        middleproxy_secret=PROXY_SECRET, clt_ipv6=my_ipv6_bytes, srv_ipv6=tg_ipv6_bytes)
-
-    dec_key, dec_iv = get_middleproxy_aes_key_and_iv(
-        nonce_srv=rpc_nonce, nonce_clt=nonce, clt_ts=crypto_ts, srv_ip=tg_ip_bytes,
-        clt_port=my_port_bytes, purpose=b"SERVER", clt_ip=my_ip_bytes, srv_port=tg_port_bytes,
-        middleproxy_secret=PROXY_SECRET, clt_ipv6=my_ipv6_bytes, srv_ipv6=tg_ipv6_bytes)
-
-    encryptor = create_aes_cbc(key=enc_key, iv=enc_iv)
-    decryptor = create_aes_cbc(key=dec_key, iv=dec_iv)
-
-    SENDER_PID = b"IPIPPRPDTIME"
-    PEER_PID = b"IPIPPRPDTIME"
-
-    # TODO: pass client ip and port here for statistics
-    handshake = RPC_HANDSHAKE + RPC_FLAGS + SENDER_PID + PEER_PID
-
-    writer_tgt.upstream = CryptoWrappedStreamWriter(writer_tgt.upstream, encryptor, block_size=16)
-    writer_tgt.write(handshake)
-    await writer_tgt.drain()
-
-    reader_tgt.upstream = CryptoWrappedStreamReader(reader_tgt.upstream, decryptor, block_size=16)
-
-    handshake_ans = await reader_tgt.read(1)
-    if len(handshake_ans) != RPC_HANDSHAKE_ANS_LEN:
-        raise ConnectionAbortedError("bad rpc handshake answer length")
-
-    handshake_type, handshake_flags, handshake_sender_pid, handshake_peer_pid = (
-        handshake_ans[:4], handshake_ans[4:8], handshake_ans[8:20], handshake_ans[20:32])
-    if handshake_type != RPC_HANDSHAKE or handshake_peer_pid != SENDER_PID:
-        raise ConnectionAbortedError("bad rpc handshake answer")
-
-    return reader_tgt, writer_tgt, my_ip, my_port
-
-
-async def do_middleproxy_handshake(proto_tag, dc_idx, cl_ip, cl_port):
-    global my_ip_info
-    global tg_connection_pool
-
-    use_ipv6_tg = (my_ip_info["ipv6"] and (config.PREFER_IPV6 or not my_ip_info["ipv4"]))
-
-    if use_ipv6_tg:
-        if dc_idx not in TG_MIDDLE_PROXIES_V6:
-            return False
-        addr, port = myrandom.choice(TG_MIDDLE_PROXIES_V6[dc_idx])
-    else:
-        if dc_idx not in TG_MIDDLE_PROXIES_V4:
-            return False
-        addr, port = myrandom.choice(TG_MIDDLE_PROXIES_V4[dc_idx])
-
-    try:
-        ret = await tg_connection_pool.get_connection(addr, port, middleproxy_handshake)
-        reader_tgt, writer_tgt, my_ip, my_port = ret
-    except ConnectionRefusedError as E:
-        print_err("The Telegram server %d (%s %s) is refusing connections" % (dc_idx, addr, port))
-        return False
-    except ConnectionAbortedError as E:
-        print_err("The Telegram server connection is bad: %d (%s %s) %s" % (dc_idx, addr, port, E))
-        return False
-    except (OSError, asyncio.TimeoutError) as E:
-        print_err("Unable to connect to the Telegram server %d (%s %s)" % (dc_idx, addr, port))
-        return False
-
-    writer_tgt = ProxyReqStreamWriter(writer_tgt, cl_ip, cl_port, my_ip, my_port, proto_tag)
-    reader_tgt = ProxyReqStreamReader(reader_tgt)
-
-    return reader_tgt, writer_tgt
-
-
 async def tg_connect_reader_to_writer(rd, wr, user, rd_buf_size, is_upstream):
     try:
         while True:
@@ -1635,26 +1145,18 @@ async def handle_client(reader_clt, writer_clt):
         return
 
     reader_clt, writer_clt, proto_tag, user, dc_idx, enc_key_and_iv, peer = clt_data
-    cl_ip, cl_port = peer
 
     update_user_stats(user, connects=1)
 
-    connect_directly = (not config.USE_MIDDLE_PROXY or disable_middle_proxy)
-
-    if connect_directly:
-        if config.FAST_MODE:
-            tg_data = await do_direct_handshake(proto_tag, dc_idx, dec_key_and_iv=enc_key_and_iv)
-        else:
-            tg_data = await do_direct_handshake(proto_tag, dc_idx)
-    else:
-        tg_data = await do_middleproxy_handshake(proto_tag, dc_idx, cl_ip, cl_port)
+    tg_data = await do_direct_handshake(
+        proto_tag, dc_idx, dec_key_and_iv=enc_key_and_iv if config.FAST_MODE else None)
 
     if not tg_data:
         return
 
     reader_tg, writer_tg = tg_data
 
-    if connect_directly and config.FAST_MODE:
+    if config.FAST_MODE:
         class FakeEncryptor:
             def encrypt(self, data):
                 return data
@@ -1665,19 +1167,6 @@ async def handle_client(reader_clt, writer_clt):
 
         reader_tg.decryptor = FakeDecryptor()
         writer_clt.encryptor = FakeEncryptor()
-
-    if not connect_directly:
-        if proto_tag == PROTO_TAG_ABRIDGED:
-            reader_clt = MTProtoCompactFrameStreamReader(reader_clt)
-            writer_clt = MTProtoCompactFrameStreamWriter(writer_clt)
-        elif proto_tag == PROTO_TAG_INTERMEDIATE:
-            reader_clt = MTProtoIntermediateFrameStreamReader(reader_clt)
-            writer_clt = MTProtoIntermediateFrameStreamWriter(writer_clt)
-        elif proto_tag == PROTO_TAG_SECURE:
-            reader_clt = MTProtoSecureIntermediateFrameStreamReader(reader_clt)
-            writer_clt = MTProtoSecureIntermediateFrameStreamWriter(writer_clt)
-        else:
-            return
 
     tg_to_clt = tg_connect_reader_to_writer(reader_tg, writer_clt, user,
                                             get_to_clt_bufsize(), False)
@@ -1778,7 +1267,6 @@ async def handle_metrics(reader, writer):
     global user_stats
     global my_ip_info
     global proxy_start_time
-    global proxy_links
     global last_clients_with_time_skew
     global last_clients_with_same_handshake
 
@@ -1795,13 +1283,6 @@ async def handle_metrics(reader, writer):
         metrics.append(["connects_all", "counter", "incoming connects", stats["connects_all"]])
         metrics.append(["handshake_timeouts", "counter", "number of timed out handshakes",
                        stats["handshake_timeouts"]])
-
-        if config.METRICS_EXPORT_LINKS:
-            for link in proxy_links:
-                link_as_metric = link.copy()
-                link_as_metric["val"] = 1
-                metrics.append(["proxy_link_info", "counter",
-                                "the proxy link info", link_as_metric])
 
         bucket_start = 0
         for bucket in STAT_DURATION_BUCKETS:
@@ -1883,23 +1364,6 @@ async def stats_printer():
                 print("%s, %d times" % (ip, times))
             print(flush=True)
             last_clients_with_same_handshake.clear()
-
-
-async def make_https_req(url, host="core.telegram.org"):
-    """ Make request, return resp body and headers. """
-    SSL_PORT = 443
-    url_data = urllib.parse.urlparse(url)
-
-    HTTP_REQ_TEMPLATE = "\r\n".join(["GET %s HTTP/1.1", "Host: %s",
-                                     "Connection: close"]) + "\r\n\r\n"
-    reader, writer = await asyncio.open_connection(url_data.netloc, SSL_PORT, ssl=True)
-    req = HTTP_REQ_TEMPLATE % (urllib.parse.quote(url_data.path), host)
-    writer.write(req.encode("utf8"))
-    data = await reader.read()
-    writer.close()
-
-    headers, body = data.split(b"\r\n\r\n", 1)
-    return headers, body
 
 
 def gen_tls_client_hello_msg(server_name):
@@ -2008,44 +1472,6 @@ async def get_mask_host_cert_len():
         await asyncio.sleep(config.GET_CERT_LEN_PERIOD)
 
 
-async def get_srv_time():
-    TIME_SYNC_ADDR = "https://core.telegram.org/getProxySecret"
-    MAX_TIME_SKEW = 30
-
-    global disable_middle_proxy
-    global is_time_skewed
-
-    want_to_reenable_advertising = False
-    while True:
-        try:
-            headers, secret = await make_https_req(TIME_SYNC_ADDR)
-
-            for line in headers.split(b"\r\n"):
-                if not line.startswith(b"Date: "):
-                    continue
-                line = line[len("Date: "):].decode()
-                srv_time = datetime.datetime.strptime(line, "%a, %d %b %Y %H:%M:%S %Z")
-                srv_time = srv_time.replace(tzinfo=datetime.timezone.utc)
-                now_time = datetime.datetime.now(datetime.timezone.utc)
-                is_time_skewed = (now_time-srv_time).total_seconds() > MAX_TIME_SKEW
-                if is_time_skewed and config.USE_MIDDLE_PROXY and not disable_middle_proxy:
-                    print_err("Time skew detected, please set the clock")
-                    print_err("Server time:", srv_time, "your time:", now_time)
-                    print_err("Disabling advertising to continue serving")
-                    print_err("Putting down the shields against replay attacks")
-
-                    disable_middle_proxy = True
-                    want_to_reenable_advertising = True
-                elif not is_time_skewed and want_to_reenable_advertising:
-                    print_err("Time is ok, reenabling advertising")
-                    disable_middle_proxy = False
-                    want_to_reenable_advertising = False
-        except Exception as E:
-            print_err("Error getting server time", E)
-
-        await asyncio.sleep(config.GET_TIME_PERIOD)
-
-
 async def clear_ip_resolving_cache():
     global mask_host_cached_ip
     min_sleep = myrandom.randrange(60 - 10, 60 + 10)
@@ -2055,65 +1481,8 @@ async def clear_ip_resolving_cache():
         await asyncio.sleep(myrandom.randrange(min_sleep, max_sleep))
 
 
-async def update_middle_proxy_info():
-    async def get_new_proxies(url):
-        PROXY_REGEXP = re.compile(r"proxy_for\s+(-?\d+)\s+(.+):(\d+)\s*;")
-        ans = {}
-        headers, body = await make_https_req(url)
-
-        fields = PROXY_REGEXP.findall(body.decode("utf8"))
-        if fields:
-            for dc_idx, host, port in fields:
-                if host.startswith("[") and host.endswith("]"):
-                    host = host[1:-1]
-                dc_idx, port = int(dc_idx), int(port)
-                if dc_idx not in ans:
-                    ans[dc_idx] = [(host, port)]
-                else:
-                    ans[dc_idx].append((host, port))
-        return ans
-
-    PROXY_INFO_ADDR = "https://core.telegram.org/getProxyConfig"
-    PROXY_INFO_ADDR_V6 = "https://core.telegram.org/getProxyConfigV6"
-    PROXY_SECRET_ADDR = "https://core.telegram.org/getProxySecret"
-
-    global TG_MIDDLE_PROXIES_V4
-    global TG_MIDDLE_PROXIES_V6
-    global PROXY_SECRET
-
-    while True:
-        try:
-            v4_proxies = await get_new_proxies(PROXY_INFO_ADDR)
-            if not v4_proxies:
-                raise Exception("no proxy data")
-            TG_MIDDLE_PROXIES_V4 = v4_proxies
-        except Exception as E:
-            print_err("Error updating middle proxy list:", E)
-
-        try:
-            v6_proxies = await get_new_proxies(PROXY_INFO_ADDR_V6)
-            if not v6_proxies:
-                raise Exception("no proxy data (ipv6)")
-            TG_MIDDLE_PROXIES_V6 = v6_proxies
-        except Exception as E:
-            print_err("Error updating middle proxy list for IPv6:", E)
-
-        try:
-            headers, secret = await make_https_req(PROXY_SECRET_ADDR)
-            if not secret:
-                raise Exception("no secret")
-            if secret != PROXY_SECRET:
-                PROXY_SECRET = secret
-                print_err("Middle proxy secret updated")
-        except Exception as E:
-            print_err("Error updating middle proxy secret, using old", E)
-
-        await asyncio.sleep(config.PROXY_INFO_UPDATE_PERIOD)
-
-
 def init_ip_info():
     global my_ip_info
-    global disable_middle_proxy
 
     def get_ip_from_url(url):
         TIMEOUT = 5
@@ -2141,15 +1510,9 @@ def init_ip_info():
     if my_ip_info["ipv6"] and (config.PREFER_IPV6 or not my_ip_info["ipv4"]):
         print_err("IPv6 found, using it for external communication")
 
-    if config.USE_MIDDLE_PROXY:
-        if not my_ip_info["ipv4"] and not my_ip_info["ipv6"]:
-            print_err("Failed to determine your ip, advertising disabled")
-            disable_middle_proxy = True
-
 
 def print_tg_info():
     global my_ip_info
-    global proxy_links
 
     print_default_warning = False
 
@@ -2159,49 +1522,10 @@ def print_tg_info():
             print("Since you have TLS only mode enabled the best port is 443", flush=True)
         print_default_warning = True
 
-    if not config.MY_DOMAIN:
-        ip_addrs = [ip for ip in my_ip_info.values() if ip]
-        if not ip_addrs:
-            ip_addrs = ["YOUR_IP"]
-    else:
-        ip_addrs = [config.MY_DOMAIN]
-
-    proxy_links = []
-
-    for user, secret in sorted(config.USERS.items(), key=lambda x: x[0]):
-        for ip in ip_addrs:
-            if config.MODES["classic"]:
-                params = {"server": ip, "port": config.PORT, "secret": secret}
-                params_encoded = urllib.parse.urlencode(params, safe=':')
-                classic_link = "tg://proxy?{}".format(params_encoded)
-                proxy_links.append({"user": user, "link": classic_link})
-                print("{}: {}".format(user, classic_link), flush=True)
-
-            if config.MODES["secure"]:
-                params = {"server": ip, "port": config.PORT, "secret": "dd" + secret}
-                params_encoded = urllib.parse.urlencode(params, safe=':')
-                dd_link = "tg://proxy?{}".format(params_encoded)
-                proxy_links.append({"user": user, "link": dd_link})
-                print("{}: {}".format(user, dd_link), flush=True)
-
-            if config.MODES["tls"]:
-                tls_secret = "ee" + secret + config.TLS_DOMAIN.encode().hex()
-                # the base64 links is buggy on ios
-                # tls_secret = bytes.fromhex("ee" + secret) + config.TLS_DOMAIN.encode()
-                # tls_secret_base64 = base64.urlsafe_b64encode(tls_secret)
-                params = {"server": ip, "port": config.PORT, "secret": tls_secret}
-                params_encoded = urllib.parse.urlencode(params, safe=':')
-                tls_link = "tg://proxy?{}".format(params_encoded)
-                proxy_links.append({"user": user, "link": tls_link})
-                print("{}: {}".format(user, tls_link), flush=True)
-
-        if secret in ["00000000000000000000000000000000", "0123456789abcdef0123456789abcdef",
-                      "00000000000000000000000000000001"]:
-            msg = "The default secret {} is used, this is not recommended".format(secret)
-            print(msg, flush=True)
-            random_secret = "".join(myrandom.choice("0123456789abcdef") for i in range(32))
-            print("You can change it to this random secret:", random_secret, flush=True)
-            print_default_warning = True
+    if any(secret in {"0" * 32, "0123456789abcdef0123456789abcdef", "0" * 31 + "1"}
+           for secret in config.USERS.values()):
+        print_err("Replace the default Telegram credential")
+        print_default_warning = True
 
     if config.TLS_DOMAIN == "www.google.com":
         print("The default TLS_DOMAIN www.google.com is used, this is not recommended", flush=True)
@@ -2337,14 +1661,6 @@ def create_utilitary_tasks(loop):
 
     stats_printer_task = asyncio.Task(stats_printer(), loop=loop)
     tasks.append(stats_printer_task)
-
-    if config.USE_MIDDLE_PROXY:
-        middle_proxy_updater_task = asyncio.Task(update_middle_proxy_info(), loop=loop)
-        tasks.append(middle_proxy_updater_task)
-
-        if config.GET_TIME_PERIOD:
-            time_get_task = asyncio.Task(get_srv_time(), loop=loop)
-            tasks.append(time_get_task)
 
     get_cert_len_task = asyncio.Task(get_mask_host_cert_len(), loop=loop)
     tasks.append(get_cert_len_task)

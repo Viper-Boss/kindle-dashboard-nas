@@ -30,5 +30,12 @@ func main() {
 	if strings.Count(s, anchor) != 1 { panic("upstream controller route changed") }
 	s = strings.Replace(s, anchor, anchor + "\n\tr.Get(\"/clients\", func(w http.ResponseWriter, r *http.Request) { render.JSON(w, r, statistic.ClientTrafficSnapshot()) })", 1)
 	if err := os.WriteFile(name, []byte(s), 0644); err != nil { panic(err) }
+	name = "config/config.go"
+	data, err = os.ReadFile(name); if err != nil { panic(err) }
+	s = string(data)
+	anchor = "func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {"
+	if strings.Count(s, anchor) != 1 { panic("upstream configuration hook changed") }
+	s = strings.Replace(s, anchor, anchor + "\n\tif key, err := kindleController(\"/root/.config/mihomo/controller.secret\", rawCfg.Listeners); err != nil { return nil, err } else { rawCfg.Secret = key }\n\trawCfg.ExternalController = \"0.0.0.0:9090\"\n\trawCfg.ExternalControllerTLS, rawCfg.ExternalControllerUnix, rawCfg.ExternalControllerPipe = \"\", \"\", \"\"", 1)
+	if err := os.WriteFile(name, []byte(s), 0644); err != nil { panic(err) }
 	fmt.Println("Applied client byte accounting and authenticated controller endpoint")
 }

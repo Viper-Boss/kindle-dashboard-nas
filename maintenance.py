@@ -121,7 +121,12 @@ class SharedStore:
         if not JOB_ID.fullmatch(job):raise ValueError('无效任务编号')
         try:
             with self.directory('logs') as directory:
-                fd=os.open(job+'.log',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+                # Only open a directory entry selected from the local allowlist.
+                name = next((entry for entry in os.listdir(directory)
+                             if re.fullmatch(r'[0-9a-f]{32}\.log', entry) and entry[:-4] == job), None)
+                if name is None:
+                    return ''
+                fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
                 if not stat.S_ISREG(os.fstat(fd).st_mode):os.close(fd);raise ValueError('维护日志不是普通文件')
                 with os.fdopen(fd,'rb') as stream:
                     stream.seek(0,2);stream.seek(max(0,stream.tell()-24000))

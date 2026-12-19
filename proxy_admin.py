@@ -100,27 +100,41 @@ def backup(path):
     return dest
 
 def managed_config(text):
-    # Remove the full top-level value, including indented lists/maps, before adding managed values.
-    keys = ['mixed-port','port','socks-port','allow-lan','bind-address','external-controller','secret','lan-allowed-ips','profile']
-    for key in keys:
-        text = re.sub(r'^' + re.escape(key) + r':[^\n]*(?:\n(?:[ \t]+[^\n]*|-[^\n]*|[ \t]*))*(?:\n|$)', '', text, flags=re.M)
-    secret = (ROOT / 'controller.secret').read_text().strip()
-    return ('mixed-port: 7890\nport: 7892\nsocks-port: 7891\nallow-lan: true\nbind-address: "*"\n'
-        'external-controller: 0.0.0.0:9090\nsecret: ' + json.dumps(secret) + '\n'
-        'lan-allowed-ips:\n  - 192.168.0.0/16\n  - 172.16.0.0/12\n  - 127.0.0.0/8\n'
-        'profile:\n  store-selected: true\n' + text.strip() + '\n')
+    import yaml
+    from service_watchdog import prepare_config
+    data = yaml.safe_load(prepare_config(text))
+    data.update({
+        'mixed-port': 7890, 'port': 7892, 'socks-port': 7891,
+        'allow-lan': True, 'bind-address': '*',
+        'lan-allowed-ips': ['192.168.0.0/16', '172.16.0.0/12', '127.0.0.0/8'],
+        'profile': {'store-selected': True},
+    })
+    return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+
+
+def write_config(path, text):
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
 
 def save_and_reload(text):
     with LOCK:
         p = ROOT / 'config.yaml'
         saved = backup(p)
         old = p.read_text()
-        tmp = p.with_suffix('.yaml.tmp')
-        tmp.write_text(managed_config(text)); os.chmod(tmp, 0o600); tmp.replace(p)
+        write_config(p, managed_config(text))
         try:
             api('/configs?force=true', 'PUT', {'path':'/root/.config/mihomo/config.yaml'})
         except Exception:
-            p.write_text(old)
+            write_config(p, old)
             api('/configs?force=true', 'PUT', {'path':'/root/.config/mihomo/config.yaml'})
             raise ValueError('配置未通过内核检查，已恢复原配置')
         return str(saved)
@@ -257,7 +271,7 @@ def action(data):
         with LOCK:
             p=ROOT/'config.yaml'; text=p.read_text(); backup(p)
             text=re.sub(r'^mode:.*$', 'mode: '+mode, text, flags=re.M) if re.search(r'^mode:',text,re.M) else 'mode: '+mode+'\n'+text
-            api('/configs','PATCH',{'mode':mode}); p.write_text(text)
+            api('/configs','PATCH',{'mode':mode}); write_config(p, text)
     elif kind == 'provider-update':
         name=data.get('provider','')
         if name not in api('/providers/proxies').get('providers',{}): raise ValueError('订阅不存在')

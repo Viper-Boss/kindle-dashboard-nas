@@ -37,22 +37,27 @@ def prepare_config(text):
     data = yaml.safe_load(text)
     if not isinstance(data, dict):
         raise ValueError('代理配置格式无效')
+    original = copy.deepcopy(data)
+    for field in ('secret', 'external-controller', 'external-controller-unix',
+                  'external-controller-pipe', 'external-controller-tls'):
+        data.pop(field, None)
     groups, listeners = data.setdefault('proxy-groups', []), data.setdefault('listeners', [])
     if not isinstance(groups, list) or not isinstance(listeners, list):
         raise ValueError('代理策略组或监听器格式无效')
     names = [p['name'] for p in data.get('proxies', []) if isinstance(p, dict) and p.get('name')]
     providers = list(data.get('proxy-providers', {}))
     if not names and not providers:
-        return text
+        data['listeners'] = [item for item in listeners if item.get('name') != PROBE_GROUP]
+        data['proxy-groups'] = [item for item in groups if item.get('name') != PROBE_GROUP]
+        return text if data == original else yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
     group = {'name': PROBE_GROUP, 'type': 'select', 'hidden': True}
     if names:
         group['proxies'] = names
     if providers:
         group['use'] = providers
     listener = {'name': PROBE_GROUP, 'type': 'socks', 'listen': '0.0.0.0',
-                'port': PROBE_PORT, 'udp': False, 'proxy': PROBE_GROUP,
-                'users': [{'username': 'kindle-probe', 'password': probe_password()}]}
-    if (next((g for g in groups if g.get('name') == PROBE_GROUP), None) == group and
+                'port': PROBE_PORT, 'udp': False, 'proxy': PROBE_GROUP}  # Auth is injected by the NAS core in memory.
+    if (data == original and next((g for g in groups if g.get('name') == PROBE_GROUP), None) == group and
             next((g for g in listeners if g.get('name') == PROBE_GROUP), None) == listener):
         return text
     if any(g.get('name') != PROBE_GROUP and g.get('port') == PROBE_PORT for g in listeners):
@@ -150,7 +155,9 @@ def whatsapp_chat_probe(dial=None, prefix=True):
 
 def whatsapp_media_probe(dial=None):
     with (dial or socks_connect)('whatsapp.net', 443) as raw:
-        with ssl.create_default_context().wrap_socket(raw, server_hostname='mmg.whatsapp.net') as s:
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        with context.wrap_socket(raw, server_hostname='mmg.whatsapp.net') as s:
             s.settimeout(6)
             s.sendall(b'HEAD / HTTP/1.1\r\nHost: mmg.whatsapp.net\r\nConnection: close\r\n\r\n')
             with s.makefile('rb') as response:

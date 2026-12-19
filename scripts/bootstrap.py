@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def write_private(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        path.write_text(text, encoding='utf-8')
-        os.chmod(path, 0o600)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as stream:
+            stream.write(text)
 
 
 def main():
@@ -32,7 +32,7 @@ def main():
     secret_path = ROOT / 'proxy/controller.secret'
     write_private(secret_path, secrets.token_hex(32))
     template = (ROOT / 'proxy/config.example.yaml').read_text(encoding='utf-8')
-    write_private(ROOT / 'proxy/config.yaml', template.replace('CONTROLLER_SECRET', secret_path.read_text().strip()))
+    write_private(ROOT / 'proxy/config.yaml', template)
     tg_path = ROOT / 'mtproto/config.py'
     write_private(tg_path, (ROOT / 'mtproto/config.example.py').read_text(encoding='utf-8').replace('MTPROTO_SECRET', secrets.token_hex(16)))
     if hasattr(os, 'chown'):
