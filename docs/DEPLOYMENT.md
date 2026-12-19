@@ -61,7 +61,7 @@ python3 -m unittest discover -s tests -v
 原有包含私密数据的迁移功能保留在 `migration/`，使用前阅读其说明。仓库不包含个人数据屏状态、账户 Key、代理订阅、生成的 MTProto 密钥或历史私密压缩包。
 ## 安全构建与更新
 
-Python 运行时使用固定摘要的 Python 3.12 / Alpine 基础镜像，安装修补后的系统库和中文字体；依赖来自根目录及 `mtproto/requirements.txt`。镜像安装完成后删除 pip 和 ensurepip，运行中的服务不需要安装软件。依赖变更请修改清单并重新构建镜像。
+Python 运行时使用固定摘要的 Python 3.15 / Alpine 基础镜像，安装修补后的系统库和中文字体；依赖来自根目录及 `mtproto/requirements.txt`。镜像安装完成后删除 pip 和 ensurepip，运行中的服务不需要安装软件。依赖变更请修改清单并重新构建镜像。
 
 Mihomo 由 `mihomo/` 中的配方从固定上游源码构建，应用 Go 依赖修补并保留 gVisor。最终镜像只有静态程序、证书、时区和许可。
 

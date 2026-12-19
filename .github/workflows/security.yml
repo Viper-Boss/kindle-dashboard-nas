@@ -15,9 +15,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: '3.15'
       - name: Install dependencies and test tools
-        run: python -m pip install -r requirements.txt -r mtproto/requirements.txt pip-audit==2.10.1 PyYAML==6.0.3
+        run: python -m pip install -r requirements.txt -r mtproto/requirements.txt pip-audit==2.10.1
       - name: Regression tests
         run: python -m unittest discover -s tests -v
       - name: Audit both runtime manifests
@@ -41,6 +41,34 @@ jobs:
           docker build --pull --no-cache -t kindle-dashboard:security .
           docker build --pull --no-cache -t nas-mtproto:security mtproto
           docker build --pull --no-cache -t nas-mihomo:security mihomo
+      - name: Verify Python in both runtime images
+        run: |
+          docker run --rm --network none kindle-dashboard:security python -c '
+          import app, io, sqlite3, sys, yaml
+          from PIL import Image
+          assert sys.version_info[:2] == (3, 15)
+          assert Image.open(io.BytesIO(app.render_dashboard({"quotas": {}, "kindle": {}}))).size == (600, 800)
+          '
+          docker run --rm --network none --tmpfs /tmp -v "$PWD/mtproto:/app:ro" nas-mtproto:security python -c '
+          import asyncio, pathlib, secrets, sys
+          import mtprotoproxy as tg, whatsapp_proxy as wa, socks
+          from Crypto.Cipher import AES
+          assert sys.version_info[:2] == (3, 15)
+          AES.new(bytes(32), AES.MODE_CTR, nonce=bytes(8))
+          config = pathlib.Path("/tmp/config.py")
+          config.write_text(pathlib.Path("config.example.py").read_text().replace("MTPROTO_SECRET", secrets.token_hex(16)))
+          sys.argv = ["mtprotoproxy.py", str(config)]
+          tg.init_config()
+          tg.setup_asyncio()
+          loop = asyncio.new_event_loop()
+          asyncio.set_event_loop(loop)
+          servers = tg.create_servers(loop) + wa.create_servers(loop)
+          assert {8443, 5222, 7777, 8766} <= {sock.getsockname()[1] for server in servers for sock in server.sockets}
+          for server in servers:
+              server.close()
+              loop.run_until_complete(server.wait_closed())
+          loop.close()
+          '
       - name: Check Go call paths and the healthcheck binary with the official vulnerability checker
         run: |
           docker build --target build -t mihomo-security-builder mihomo
