@@ -276,21 +276,23 @@ class Worker:
         return images
 
     def scanner(self):
-        target=self.state/'scanner/trivy'
-        if target.exists():return target
+        version='0.77.0'
+        target=self.state/'scanner'/('trivy-'+version)
+        if target.is_file() and not target.is_symlink():
+            return target
         self.stage('准备镜像安全检查')
         arch={'aarch64':'ARM64','arm64':'ARM64','x86_64':'64bit','amd64':'64bit'}.get(platform.machine().lower())
         if not arch:raise ValueError('此 NAS 架构暂不支持自动镜像扫描')
-        version='0.76.1';name=f'trivy_{version}_Linux-{arch}.tar.gz'
+        name=f'trivy_{version}_Linux-{arch}.tar.gz'
         base='https://github.com/aquasecurity/trivy/releases/download/v'+version+'/'
         with self.m.open_url(base+name,timeout=180) as response:data=response.read(100_000_000)
-        with self.m.open_url(base+f'trivy_{version}_checksums.txt',timeout=30) as response:checks=response.read().decode()
-        wanted=next((line.split()[0] for line in checks.splitlines() if line.split()[-1]==name),None)
+        wanted={'ARM64':'fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595',
+                '64bit':'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6'}[arch]
         if hashlib.sha256(data).hexdigest()!=wanted:raise ValueError('安全扫描器校验失败')
         with tarfile.open(fileobj=io.BytesIO(data)) as archive:
             member=archive.getmember('trivy')
             if not member.isfile():raise ValueError('扫描器归档无效')
-            target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(archive.extractfile(member).read());target.chmod(0o755)
+            write_source(self.state, 'scanner/'+target.name, archive.extractfile(member).read(), 0o755)
         return target
 
     def validate(self, source, images, workspace):

@@ -36,9 +36,9 @@ def main():
     if args.seed_trivy:
         scanner=Path(args.seed_trivy).resolve()
         version=subprocess.check_output([str(scanner),'--version'],text=True)
-        if 'Version: 0.76.1' not in version:raise SystemExit('扫描器版本不匹配')
+        if 'Version: 0.77.0' not in version.splitlines():raise SystemExit('扫描器版本不匹配')
         (state/'scanner').mkdir(exist_ok=True)
-        shutil.copy2(scanner,state/'scanner/trivy');(state/'scanner/trivy').chmod(0o755)
+        shutil.copy2(scanner,state/'scanner/trivy-0.77.0');(state/'scanner/trivy-0.77.0').chmod(0o755)
     if args.seed_cache and not (state/'trivy-cache').exists():
         shutil.copytree(args.seed_cache,state/'trivy-cache')
     unit='''[Unit]

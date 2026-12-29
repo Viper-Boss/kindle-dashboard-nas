@@ -35,7 +35,7 @@ def checks(service):
                 result=dict(checks=[dict(ok=True,detail=t) for t in (['聊天 Noise · 已验证','媒体 TLS · 已验证'] if is_wa else ['MTProto DC2 · 已验证'])]))
 
 services=['telegram','whatsapp']
-proxy=dict(version='v1.19.33',mode='rule',upload=13456722,download=936472810,connectionCount=2,
+proxy=dict(version='v1.19.36-security.1',mode='rule',upload=13456722,download=936472810,connectionCount=2,
            groups=[group(k,s) for k,s in zip(names,['自动选择',unit[0],unit[3],unit[2],unit[0]])],
            providers=[dict(name='airport',updatedAt=iso,count=6)],
            telegram=dict(server='192.0.2.200',port=8443,secret='示例已隐藏',link='https://example.invalid/telegram'),
@@ -61,7 +61,7 @@ week.append(dict(day=day.isoformat(),**total(clients)))
 leaders=[dict(id=c['id'],label=c['label'],total=c['upload']+c['download']) for c in clients]
 assert sum(c['total'] for c in leaders)==sum(total(clients).values())
 overview=dict(storage=storage,worker=worker,commit='0e7d2c13'+'0'*32,traffic=dict(collector=collector,days=week,leaders=leaders))
-maintenance=dict(**overview,components={'Python':'3.15.3','Pillow':'13.0.0','Mihomo':proxy['version'],'PyCryptodome':'4.8.0','Telegram / WhatsApp 转发':'1.2.1'},
+maintenance=dict(**overview,components={'Python':'3.15.3','Pillow':'13.0.0','Mihomo':proxy['version'],'PyCryptodome':'4.8.1','Telegram / WhatsApp 转发':'1.2.2'},
                  current={'commit':overview['commit']},latest=dict(commit=overview['commit'],message='流量历史与组件更新',ready=True,url='https://example.invalid/'),
                  settings=dict(autoSync=True),jobs=[dict(kind='upgrade',id='a'*32,state='success',stage='已完成',requestedAt=iso)],logSettings=dict(enabled=True,maxMB=500))
 data={'/admin/proxy/status':proxy,'/admin/maintenance/status':maintenance,'/admin/maintenance/overview':overview,'/auth/session':{'username':'admin'}}

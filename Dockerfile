@@ -13,7 +13,7 @@ WORKDIR /app
 RUN apk upgrade --no-cache && apk add --no-cache tzdata
 COPY --from=fonts /usr/share/fonts /usr/share/fonts
 
-RUN python -m pip install --no-cache-dir --upgrade pip==26.2.2
+RUN python -m pip install --no-cache-dir --upgrade pip==26.3.1
 
 COPY requirements.txt .
 # CVE-2026-137940: the renderer never needs ImageMath. Exclude the

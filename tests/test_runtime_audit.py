@@ -14,7 +14,7 @@ from scripts import audit_runtime as audit
 class RuntimeAuditTests(unittest.TestCase):
     def setUp(self):
         self.pins = {'pillow': '13.0.0', 'pyyaml': '6.0.5', 'pysocks': '1.7.1',
-                     'pycryptodome': '4.8.0'}
+                     'pycryptodome': '4.8.1'}
         self.advisory = {'id': 'CVE-2026-137940', 'aliases': ['GHSA-rr9w-vmjp-9cg9'],
                          'fix_versions': []}
         self.packages = [{'name': name, 'version': version, 'vulns': []}

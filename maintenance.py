@@ -301,6 +301,7 @@ def status():
 def components():
     import platform
     versions={'Python':platform.python_version(),'Pillow':importlib.metadata.version('Pillow'),
+              'PyYAML':importlib.metadata.version('PyYAML'),
               'Mihomo':None,'Telegram / WhatsApp 转发':None,'转发 Python':None,'PyCryptodome':None,'PySocks':None}
     try:
         import proxy_admin

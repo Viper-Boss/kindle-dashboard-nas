@@ -1,6 +1,6 @@
 FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
 RUN apk upgrade --no-cache \
-    && python -m pip install --no-cache-dir --upgrade pip==26.2.2
+    && python -m pip install --no-cache-dir --upgrade pip==26.3.1
 COPY requirements.txt /tmp/proxy-requirements.txt
 RUN python -m pip install --no-cache-dir -r /tmp/proxy-requirements.txt
 RUN python -m pip uninstall -y pip \

@@ -1,6 +1,6 @@
 FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
-ARG MIHOMO_COMMIT=3f27ef39f8c96bbfbc8b0b9bb10f5c9ef60149d8
-ARG MIHOMO_SOURCE_SHA256=ecda5f8c8a8a1d60bc088c2640c85d92c8f002c0686234a26bdf671735afe216
+ARG MIHOMO_COMMIT=d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0
+ARG MIHOMO_SOURCE_SHA256=b7a7576aae4317ede2e4fb1f211fe785aa79295a3fc4ea81f764a48b62201889
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=1400MiB
 RUN apk add --no-cache git ca-certificates tzdata
 WORKDIR /src
@@ -18,7 +18,7 @@ RUN go run /tmp/patch-traffic.go \
     && go test ./config -run ^TestKindleController \
     && go test ./tunnel/statistic -run '^Test(ShortConnectionsAndMidnight|ConcurrentByteAccounting)$'
 RUN go build -tags with_gvisor -trimpath -buildvcs=false \
-       -ldflags '-s -w -X github.com/metacubex/mihomo/constant.Version=v1.19.33-security.5' -o /out/mihomo .
+       -ldflags '-s -w -X github.com/metacubex/mihomo/constant.Version=v1.19.36-security.1' -o /out/mihomo .
 COPY healthcheck.go /tmp/healthcheck.go
 RUN go build -trimpath -o /out/healthcheck /tmp/healthcheck.go
 

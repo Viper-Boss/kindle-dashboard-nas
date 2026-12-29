@@ -74,13 +74,13 @@ jobs:
         run: |
           docker build --target build -t mihomo-security-builder mihomo
           docker run --rm mihomo-security-builder sh -ec '
-            go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+            go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
             /go/bin/govulncheck -tags with_gvisor .
             /go/bin/govulncheck -mode=binary /out/healthcheck
           '
       - name: Install checksum-verified Trivy
         env:
-          VERSION: '0.76.1'
+          VERSION: '0.77.0'
           ARCH: ${{ matrix.trivy_arch }}
         run: |
           curl --fail --location --retry 3 -O "https://github.com/aquasecurity/trivy/releases/download/v${VERSION}/trivy_${VERSION}_Linux-${ARCH}.tar.gz"
