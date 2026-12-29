@@ -1,0 +1,42 @@
+<div class="overview-grid">
+  <section class="card route-card">
+    <div class="desk-panel-head">
+      <h2>代理线路</h2>
+      <a href="#nodes">管理节点 <span aria-hidden="true">→</span></a>
+    </div>
+    <div id="route-notice" class="issue" role="status" hidden></div>
+    <div id="overview-routes" class="route-list" aria-busy="true">
+      <div class="route-loading">通用代理</div>
+      <div class="route-loading">Telegram</div>
+      <div class="route-loading">WhatsApp</div>
+    </div>
+    <div class="panel-foot"><span id="route-clock">等待读取协议检测记录</span><a href="#services">检测详情 →</a></div>
+  </section>
+  <section class="card capacity-card">
+    <div class="desk-panel-head"><h2>NAS 存储</h2><a href="#updates">维护与备份 →</a></div>
+    <div id="overview-disk" aria-live="polite">正在读取数据卷…</div>
+    <div id="overview-maintenance" class="compact-meta"></div>
+    <div class="panel-foot"><span id="overview-version">正在核对版本…</span><span id="overview-agent"></span></div>
+  </section>
+  <section class="card trend-card">
+    <div class="desk-panel-head"><h2>网络流量</h2>
+      <div class="period-toggle" role="group" aria-label="流量时间范围">
+        <button type="button" aria-pressed="true" id="range-week">近 7 天</button>
+        <button type="button" aria-pressed="false" id="range-live">实时速率</button>
+      </div>
+    </div>
+    <div class="metric-band">
+      <div><span id="down-title">今日下载</span><strong id="metric-download">—</strong></div>
+      <div><span id="up-title">今日上传</span><strong id="metric-upload">—</strong></div>
+      <div><span>活动连接</span><a id="metric-connections" href="#connections">—</a></div>
+    </div>
+    <div class="overview-plot" id="week-plot"></div>
+    <div class="panel-foot"><span id="traffic-caption">正在读取历史…</span><a href="#traffic">流量统计 →</a></div>
+  </section>
+  <section class="card leaders-card">
+    <div class="desk-panel-head"><h2>今日客户端</h2><span id="leaders-scope">上传和下载</span></div>
+    <div id="overview-leaders" class="overview-list">正在读取用量…</div>
+    <div class="panel-foot"><span id="collector-state">正在核对采集时间…</span><a href="#traffic">全部客户端 →</a></div>
+  </section>
+</div>
+<div class="overview-note" role="status" id="overview-error" hidden></div>

@@ -20,6 +20,13 @@
 - 页首「全站今日、本月、今年」不受客户端筛选影响，趋势、服务和客户端列表均遵循筛选条件。
 - 私有数据不提交 GitHub；迁移导出使用 SQLite 在线备份，而不直接打包正在变化的 WAL 数据库。
 
+## 快照和剩余空间
+
+- 在「组件升级」发起流量备份。维护服务从 SQLite 在线复制，校验后替换 `security-staging/maintenance-private/manual-traffic/traffic.sqlite3`。手动快照只保留最近成功的一份，升级回退点另行保存。建议另做异盘备份。
+- 数据卷低于 20 GiB 时提示。开始构建前项目卷和 Docker 数据卷各需 12 GiB 可用空间，构建后各需 4 GiB，写入升级快照后再次核对项目卷。手动快照要求至少 128 MiB。容量无法读取时暂停相应操作。系统不会自动清理录像。
+- 流量统计支持按服务与客户端组合筛选，导出沿用相同条件。首页展示最近 7 天和今日前 4 台设备。
+- 连接服务保存最近 60 次正式线路检测，页面显示最近 24 次。WhatsApp 分开显示聊天和媒体结果。检测只执行协议探测，不代替手机客户端实际收发验收。
+
 ## 安装 NAS 升级服务
 
 在项目目录使用 root 执行：
@@ -28,7 +35,7 @@
 sudo python3 scripts/install-maintenance.py --project "$PWD" --current-commit <已部署的40位提交SHA>
 ```
 
-要求 systemd、Docker Compose、出站访问 GitHub/镜像源和足够磁盘。维护服务为 kindle-maintenance.service；私有回退及构建状态存放 项目的 security-staging/maintenance-private（数据盘上），权限 700。Web 容器没有 Docker socket，仅能提交固定的 upgrade/rollback 请求。
+要求 systemd、Docker Compose、出站访问 GitHub/镜像源和足够磁盘。维护服务为 kindle-maintenance.service；私有回退及构建状态存放 项目的 security-staging/maintenance-private（数据盘上），权限 700。Web 容器没有 Docker socket，仅能提交固定的 upgrade、rollback、logs 和 snapshot 请求。
 
 「组件升级」显示后台、Mihomo、Python、Pillow、PyCryptodome、PySocks 的实际版本。手动检查读取固定仓库 Viper-Boss/kindle-dashboard-nas 的 main；升级该仓库锁定的组件组合，不会用不兼容的官方 latest 覆盖定制内核。
 

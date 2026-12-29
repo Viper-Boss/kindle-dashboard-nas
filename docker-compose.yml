@@ -29,6 +29,7 @@ services:
     - ./app.py:/app/app.py:ro
     - ./proxy_admin.py:/app/proxy_admin.py:ro
     - ./admin_ui.py:/app/admin_ui.py:ro
+    - ./ui:/app/ui:ro
     - ./admin_extensions.py:/app/admin_extensions.py:ro
     - ./management.py:/app/management.py:ro
     - ./maintenance.py:/app/maintenance.py:ro

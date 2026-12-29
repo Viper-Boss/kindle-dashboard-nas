@@ -167,12 +167,14 @@ def status():
     config = api('/configs')
     connections = api('/connections')
     groups = []
+    hourly = __import__('service_watchdog').hourly_summary(proxies)
     for name, item in proxies.items():
         if 'all' not in item or item.get('hidden') or name.startswith('__kindle_'): continue
         nodes = []
         for node in item['all']:
             obj = proxies.get(node, {})
-            history = obj.get('history') or []
+            targeted = (obj.get('extra') or {}).get(hourly.get('url')) or {}
+            history = targeted.get('history') or obj.get('history') or []
             nodes.append({'name':node,'type':obj.get('type',''),'delay':history[-1].get('delay') if history else None,
                 'alive':obj.get('alive'),'selected':node == item.get('now')})
         groups.append({'name':name,'type':item['type'],'now':item.get('now'),'nodes':nodes})
@@ -188,11 +190,11 @@ def status():
         'providers':[{'name':k,'updatedAt':v.get('updatedAt'),'count':len(v.get('proxies',[]))} for k,v in providers.items() if v.get('vehicleType')=='HTTP'],
         'upload':connections.get('uploadTotal',0),'download':connections.get('downloadTotal',0),
         'connectionCount':len(connections.get('connections') or []),'memory':connections.get('memory',0),
-        'connections':[{'id':c['id'],'host':c.get('metadata',{}).get('host') or c.get('metadata',{}).get('destinationIP'),
+        'connections':[{'id':c['id'],'source':c.get('metadata',{}).get('sourceIP'),'host':c.get('metadata',{}).get('host') or c.get('metadata',{}).get('destinationIP'),
             'network':c.get('metadata',{}).get('network'),'chains':c.get('chains',[]),'upload':c.get('upload',0),'download':c.get('download',0)} for c in (connections.get('connections') or [])[:100]],
         'telegram':tg, 'whatsapp':wa, 'access':access,
         'serviceHealth':__import__('service_watchdog').snapshot(),
-        'autoSelection':__import__('service_watchdog').hourly_summary(proxies)}
+        'autoSelection':hourly}
 
 def action(data):
     kind = data.get('action')
@@ -318,7 +320,7 @@ def section():
 <div id="proxy-stats" class="proxy-stats"></div><div id="proxy-message" role="status" aria-live="polite">正在读取代理状态…</div>
 <div class="toolbar"><input id="proxy-search" placeholder="搜索节点名称 / 协议" style="max-width:340px"><label><input id="proxy-sort" type="checkbox" style="width:auto"> 按延迟排序</label></div>
 <div id="proxy-hourly" class="service-hourly"></div><div id="proxy-groups"></div><div id="proxy-providers"></div><div id="proxy-telegram"></div><div id="proxy-whatsapp"></div>
-<p class="hint"><a href="https://github.com/Viper-Boss/kindle-dashboard-nas" target="_blank" rel="noopener">项目源码（AGPL-3.0）</a></p><details><summary>活动连接</summary><div style="overflow:auto"><table><thead><tr><th>目标</th><th>协议 / 路径</th><th>上传 / 下载</th><th></th></tr></thead><tbody id="proxy-connections"></tbody></table></div></details></section>
+<p class="hint"><a href="https://github.com/Viper-Boss/kindle-dashboard-nas" target="_blank" rel="noopener">项目源码（AGPL-3.0）</a></p><details><summary>活动连接</summary><div class="connection-tools"><input id="connection-search" type="search" placeholder="搜索客户端 IP、目标或线路" aria-label="搜索连接"><label><input type="checkbox" id="connection-pause"> 暂停列表刷新</label><span class="hint" id="connection-count"></span></div><div style="overflow:auto"><table><thead><tr><th>客户端 / 目标</th><th>协议 / 路径</th><th>上传 / 下载</th><th></th></tr></thead><tbody id="proxy-connections"></tbody></table></div></details></section>
 <script>(()=>{'use strict';
 const GROUP_INFO={'数据屏代理':['默认出口','没有匹配到其他规则的流量都从这里出去，数据屏的行情/用量请求也走它。'],'Telegram代理':['Telegram 出口','只处理 Telegram 服务器地址的流量（含本 NAS 的 Telegram 代理转发）；默认跟随“默认出口”，想单独指定线路时在这里选。'],'WhatsApp代理':['WhatsApp 出口','只处理 whatsapp.net 的流量；默认跟随“默认出口”，想单独指定线路时在这里选。'],'自动选择':['自动测速','内核定时测速，自动挑选最快的节点，不需要手动切换。'],'GLOBAL':['全局模式出口','仅在运行模式为“全局代理”时才使用；规则模式下这一组不起作用。']};
 const TYPE_NAME={Selector:'手动选择',URLTest:'自动测速',Fallback:'故障转移',LoadBalance:'负载均衡',Relay:'链式代理',Direct:'直连',Reject:'拦截'};
@@ -326,9 +328,30 @@ const typeName=t=>TYPE_NAME[t]||t;
 const groupInfo=g=>{const k=GROUP_INFO[g.name];return k?{title:k[0],desc:k[1]}:{title:g.name,desc:typeName(g.type)+'策略组'}};
 window.kindleGroupInfo=groupInfo;window.kindleTypeName=typeName;
 let state=null,last=null,busy=0;const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),bytes=n=>{n=Number(n)||0;const u=['B','KB','MB','GB'];let i=0;while(n>=1024&&i<3){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]};
-async function call(path,data){const r=await fetch('/admin/proxy/'+path,{credentials:'same-origin',cache:'no-store',...(data?{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'KindleAdmin'},body:JSON.stringify(data)}:{})});const j=await r.json();if(!r.ok)throw Error(j.error||'请求失败');return j}
-function message(text,bad=false){$('proxy-message').textContent=text;$('proxy-message').style.color=bad?'#b93636':'#237847'}
+async function call(path,data){const r=await fetch('/admin/proxy/'+path,{credentials:'same-origin',cache:'no-store',...(!data&&globalThis.AbortSignal?.timeout?{signal:AbortSignal.timeout(25000)}:{}),...(data?{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'KindleAdmin'},body:JSON.stringify(data)}:{})});const j=await r.json();if(!r.ok)throw Error(j.error||'请求失败');return j}
+function message(text,bad=false){
+ for(const el of document.querySelectorAll('#proxy-message,.proxy-feedback')){
+  el.dataset.error=String(bad);el.textContent=text;el.style.color=bad?'#b93636':'#237847';
+  el.hidden=el.classList.contains('proxy-feedback')&&!bad&&text.startsWith('状态已更新');
+ }
+}
+// Leave the exact input and its focus in place while the status above it changes.
+function serviceCard(element,html){
+ const root=$(element),editing=root.querySelector(':scope > details[open]');
+ if(!editing){root.innerHTML=html;return}
+ const template=document.createElement('template');template.innerHTML=html;
+ const next=template.content.querySelector(':scope > details')||template.content.querySelector('details');
+ if(!next){root.innerHTML=html;return}
+ for(const child of Array.from(root.children))if(child!==editing)child.remove();
+ for(const child of Array.from(template.content.children)){
+  if(child===next)break;
+  editing.before(child);
+ }
+ while(next.nextElementSibling)root.append(next.nextElementSibling);
+}
 
+const expanded=new Set();
+function remember(key,on){if(on)expanded.add(key);else expanded.delete(key)}
 function renderServiceHealth(){
  const h=state.serviceHealth||{},date=t=>t?new Date(t*1000).toLocaleString('zh-CN',{hour12:false}):'尚未检测';
  const phase={waiting:'等待检测',disabled:'已关闭',paused:'已暂停',checking:'正在检测',healthy:'协议检测通过',retry:'等待复测',cooldown:'冷却中',unavailable:'未找到可用备用节点','relay-error':'正式转发异常',error:'检测暂不可用'};
@@ -344,6 +367,23 @@ function renderServiceHealth(){
    '<div class="service-controls"><label><input type="checkbox" data-service-auto="'+service+'"'+(on?' checked':'')+'> 自动检测与故障切换</label><button type="button" data-service-check="'+service+'"'+(!on||s.phase==='checking'?' disabled':'')+'>立即检测</button></div>'+
    '<p class="feature-note">每 '+(h.interval||60)+' 秒检测；连续 '+(h.failureThreshold||3)+' 次失败才寻找备用节点；备用节点复测两次，切换后冷却 '+((h.cooldownSeconds||600)/60)+' 分钟。检测不会登录账号或发送消息。</p>'+
    '<details><summary>最近自动切换记录</summary>'+((h.events||[]).filter(e=>e.service===service).slice(0,6).map(e=>'<p class="hint">'+esc(date(e.time))+' · '+esc({switch:'故障切换',pin:'固定可用线路','no-candidate':'未找到备用节点','reconnect-warning':'清理旧连接未完成'}[e.kind]||e.kind)+'<br>'+esc(e.previous||'')+(e.node?' → '+esc(e.node):'')+'</p>').join('')||'<p class="hint">尚无自动切换记录。</p>')+'</details>';
+  const samples=(s.history||[]).slice(-24);
+  if(samples.length){
+    const passed=samples.filter(r=>r.ok).length;
+    const details=document.createElement('details');
+    details.innerHTML='<summary>最近 '+samples.length+' 次检测 · '+passed+' 次通过</summary>'+
+      samples.slice().reverse().map(r=>{
+        const result=service==='whatsapp'&&r.checks?.length===2?
+          '聊天'+(r.checks[0]?'通过':'失败')+' · 媒体'+(r.checks[1]?'通过':'失败'):(r.ok?'通过':'失败');
+        return '<div class="service-history-row"><time>'+esc(date(r.at))+'</time><span>'+esc(r.node)+'<br>'+result+(r.ms!=null?' · '+esc(r.ms)+' ms':'')+'</span></div>'
+      }).join('');
+    details.open=expanded.has(service+'-history');
+    details.ontoggle=()=>remember(service+'-history',details.open);
+    box.append(details);
+  }
+  const log=box.querySelector('details');
+  log.open=expanded.has(service+'-events');
+  log.ontoggle=()=>remember(service+'-events',log.open);
   container.append(box);
  }
  for(const b of document.querySelectorAll('[data-service-auto]'))b.onchange=()=>run({action:'service-health-toggle',service:b.dataset.serviceAuto,enabled:b.checked},b);
@@ -351,26 +391,70 @@ function renderServiceHealth(){
  const a=state.autoSelection||{},el=$('proxy-hourly');
  el.innerHTML='<div class="desk-panel-head"><h3>通用代理 · 定时测速规则</h3><span class="chip">'+(a.generalFollowsAuto?'通用出口跟随自动选择':'通用出口当前为固定线路')+'</span></div>'+
   (a.error?'<p class="hint">'+esc(a.error)+'</p>':'<p class="hint">每 '+esc(a.interval?Number(a.interval)/60:'—')+' 分钟主动测速 · '+(a.lazy?'空闲时可能跳过':'空闲时也测速')+' · 单节点超时 '+esc(a.timeout)+' ms · 切换容差 '+esc(a.tolerance)+' ms</p><p class="hint">探测地址：'+esc(a.url)+' · 预期 HTTP '+esc(a.expectedStatus)+'<br>最近节点记录：'+esc(a.latestSampleAt?new Date(a.latestSampleAt).toLocaleString('zh-CN',{hour12:false}):'尚未采样')+' · 有结果 '+(a.tested||0)+' / '+(a.total||0)+' · 可用 '+(a.available||0)+'</p>')+
-  '<p class="feature-note">每小时是内核的测速周期，不是重启。内核不提供精确的下次执行时间或逐节点进度，这里展示真实规则与结果；服务保障的检测进度显示在“连接服务”页。页面每 5 秒读取状态，不会触发测速。</p>';
+  '<div class="fastest">'+(a.fastest||[]).map((r,index)=>'<span>'+(index+1)+'. '+esc(r.node)+' <b>'+esc(r.ms)+' ms</b></span>').join('')+'</div>'+
+  '<p class="feature-note">排名按各节点最近有效样本计算，可能来自不同轮次。内核不提供精确倒计时。手动测速不会切换独立服务出口。</p>';
+ const main=state.groups.find(g=>g.name==='数据屏代理');
+ if(state.mode==='rule'&&!a.error&&!a.generalFollowsAuto&&main?.nodes.some(n=>n.name==='自动选择')){
+   const b=document.createElement('button');b.type='button';b.textContent='恢复每小时自动选择';b.disabled=busy>0;
+   b.onclick=()=>run({action:'select',group:'数据屏代理',node:'自动选择'},b);
+   el.append(b);
+ }
 }
 
-function render(){if(!state)return;const search=$('proxy-search').value.toLowerCase();$('proxy-groups').innerHTML='';for(const g of state.groups){const wrap=document.createElement('div');const info=groupInfo(g);wrap.dataset.group=g.name;wrap.innerHTML='<div class="group-bar"><div><h3 class="group-head">'+esc(info.title)+' <small>'+esc(g.name)+' · '+esc(typeName(g.type))+'</small></h3><p class="hint">'+esc(info.desc)+'</p><p class="hint">当前使用：<b>'+esc(g.now)+'</b>'+(g.type==='Selector'?' · 点击下方节点即可切换':' · 由内核按测速结果自动选择，无需手动切换')+'</p></div></div>';const test=document.createElement('button');test.type='button';test.textContent='测试本组延迟';test.disabled=busy>0;test.onclick=()=>run({action:'test-all',group:g.name},test);wrap.querySelector('.group-bar').append(test);const grid=document.createElement('div');grid.className='nodegrid';grid.style.marginTop='12px';let nodes=g.nodes.filter(n=>(n.name+' '+n.type).toLowerCase().includes(search));if($('proxy-sort').checked)nodes.sort((a,b)=>(a.delay>0?a.delay:Infinity)-(b.delay>0?b.delay:Infinity));for(const n of nodes){const card=document.createElement('div');card.className='node'+(n.selected?' current':'');const delay=n.delay==null?'未测试':n.delay>0?n.delay+' ms':'超时 / 不可用';const cls=n.delay>0?(n.delay<150?'good':n.delay<300?'mid':'slow'):n.delay===0?'bad':'',bar=n.delay>0?Math.max(8,Math.min(100,100-n.delay/5)):0;card.innerHTML='<div class="node-head"><b>'+esc(n.name)+'</b>'+(n.selected?'<span class="node-check" title="当前使用">✓</span>':'')+'</div><div class="node-meta"><span class="chip">'+esc(n.type)+'</span><span class="lat-text '+cls+'">'+esc(delay)+'</span></div><div class="lat"><i class="'+cls+'" style="width:'+bar+'%"></i></div>';const act=document.createElement('div');act.className='node-actions';if(g.type==='Selector'){const b=document.createElement('button');b.type='button';b.className='btn-use';b.textContent=n.selected?'使用中':'使用此节点';b.disabled=n.selected||busy>0;b.onclick=()=>run({action:'select',group:g.name,node:n.name},b);act.append(b)}const t=document.createElement('button');t.type='button';t.textContent='测延迟';t.disabled=busy>0;t.onclick=()=>run({action:'delay',node:n.name},t);act.append(t);card.append(act);grid.append(card)}wrap.append(grid);$('proxy-groups').append(wrap)}
+function render(){if(!state)return;const search=$('proxy-search').value.toLowerCase();$('proxy-groups').innerHTML='';for(const g of state.groups){const wrap=document.createElement('div');const info=groupInfo(g);wrap.dataset.group=g.name;wrap.innerHTML='<div class="group-bar"><div><h3 class="group-head">'+esc(info.title)+' <small>'+esc(g.name)+' · '+esc(typeName(g.type))+'</small></h3><p class="hint">'+esc(info.desc)+'</p><p class="hint">当前使用：<b>'+esc(g.now)+'</b>'+(g.type==='Selector'?' · 点击下方节点即可切换':' · 由内核按测速结果自动选择，无需手动切换')+'</p></div></div>';const test=document.createElement('button');test.type='button';test.textContent='测试本组延迟';test.disabled=busy>0;test.onclick=()=>run({action:'test-all',group:g.name},test);wrap.querySelector('.group-bar').append(test);const grid=document.createElement('div');grid.className='nodegrid';grid.style.marginTop='12px';const longest=Math.max(1,...g.nodes.map(n=>n.delay||0));let nodes=g.nodes.filter(n=>(n.name+' '+n.type).toLowerCase().includes(search));if($('proxy-sort').checked)nodes.sort((a,b)=>(a.delay>0?a.delay:Infinity)-(b.delay>0?b.delay:Infinity));for(const n of nodes){const card=document.createElement('div');card.className='node'+(n.selected?' current':'');const delay=n.delay==null?'未测试':n.delay>0?n.delay+' ms':'超时 / 不可用';const cls=n.delay>0?(n.delay<150?'good':n.delay<300?'mid':'slow'):n.delay===0?'bad':'',bar=n.delay>0?100*n.delay/longest:0;card.innerHTML='<div class="node-head"><b>'+esc(n.name)+'</b>'+(n.selected?'<span class="node-check" title="当前使用">✓</span>':'')+'</div><div class="node-meta"><span class="chip">'+esc(n.type)+'</span><span class="lat-text '+cls+'">'+esc(delay)+'</span></div><div class="lat" title="长度为本组相对延迟，越短越快"><i class="'+cls+'" style="width:'+bar+'%"></i></div>';const act=document.createElement('div');act.className='node-actions';if(g.type==='Selector'){const b=document.createElement('button');b.type='button';b.className='btn-use';b.textContent=n.selected?'使用中':'使用此节点';b.disabled=n.selected||busy>0;b.onclick=()=>run({action:'select',group:g.name,node:n.name},b);act.append(b)}const t=document.createElement('button');t.type='button';t.textContent='测延迟';t.disabled=busy>0;t.onclick=()=>run({action:'delay',node:n.name},t);act.append(t);card.append(act);grid.append(card)}wrap.append(grid);$('proxy-groups').append(wrap)}
 $('proxy-providers').innerHTML='';for(const p of state.providers){const row=document.createElement('div');row.className='toolbar';row.innerHTML='<span>订阅 '+esc(p.name)+' · '+p.count+' 节点 · 更新于 '+esc(p.updatedAt?new Date(p.updatedAt).toLocaleString():'未知')+'</span>';const b=document.createElement('button');b.type='button';b.textContent='更新订阅';b.disabled=busy>0;b.onclick=()=>run({action:'provider-update',provider:p.name},b);row.append(b);$('proxy-providers').append(row)}
 const acc=state.access||{},gnow=n=>{const g=state.groups.find(x=>x.name===n);return g?g.now:null};
 const wanRow=k=>{const a=acc[k]||{},st=a.stats||{};return '<div class="wan-row"><div><b>允许外网访问</b><p class="hint">'+(a.wan?'已开启：外网设备也能连接（还需要路由器转发对应端口）。':'已关闭：只接受局域网设备，来自外网的连接会被直接拒绝。')+'</p><p class="hint">已接入：局域网 '+(st.lan||0)+' 次 · 外网 '+(st.wan||0)+' 次 · 已拒绝 '+(st.blocked||0)+' 次（自转发进程启动起）</p></div><label class="switch" title="允许外网访问"><input type="checkbox" data-wan="'+k+'"'+(a.wan?' checked':'')+'><i></i></label></div>'};
-const egressRow=(n,label,extra)=>{const now=gnow(n);return '<div class="egress-row"><div><b>出口线路</b><p class="hint">'+(now?label+'当前使用：<b>'+esc(now)+'</b> · <a href="#nodes">去选择</a>':'目前和“默认出口”共用线路。')+'</p></div>'+(now?'':extra)+'</div>'};
-const tg=state.telegram;$('proxy-telegram').innerHTML=tg.link?'<h3>Telegram 代理</h3><p>局域网地址：<code>'+esc(tg.server)+':'+esc(tg.port)+'</code></p><p><a class="linkbtn" href="'+esc(tg.link)+'" target="_blank" rel="noopener">添加到 Telegram（局域网）</a>'+(tg.externalLink?' <a class="linkbtn" href="'+esc(tg.externalLink)+'" target="_blank" rel="noopener">添加到 Telegram（外网）</a>':'')+'</p><p class="hint">密钥：<code>'+esc(tg.secret)+'</code> · '+esc(tg.note||'')+'</p>'+egressRow('Telegram代理','Telegram 出口','<button type="button" id="tg-group-add">单独设置出口</button>')+wanRow('telegram')+'<p>外网主机：<code>'+esc(tg.publicHost||'尚未设置')+'</code></p><details><summary aria-label="修改 Telegram 外网地址">修改外网地址</summary><div class="toolbar"><input aria-label="Telegram 外网域名或 IP" id="tg-host" placeholder="公网域名或 IP，不含端口" style="max-width:440px"><button type="button" id="tg-host-save">保存外网地址</button></div></details>':'<h3>Telegram 代理</h3><p class="hint">Telegram MTProto 尚未部署。</p>';
-const tgHost=$('tg-host');if(tgHost){tgHost.value=tg.publicHost||'';$('tg-host-save').onclick=()=>run({action:'telegram-settings',publicHost:tgHost.value},$('tg-host-save'))}
+const egressRow=(n,label,extra)=>{const now=gnow(n);return '<div class="egress-row"><div><b>出口线路</b><p class="hint">'+(now?label+'当前使用：<b>'+esc(now)+'</b> · <a href="#nodes" data-route-group="'+esc(n)+'">去选择</a>':'目前和“默认出口”共用线路。')+'</p></div>'+(now?'':extra)+'</div>'};
+const tg=state.telegram;serviceCard('proxy-telegram',tg.link?'<h3>Telegram 代理</h3><p>局域网地址：<code>'+esc(tg.server)+':'+esc(tg.port)+'</code></p><p><a class="linkbtn" href="'+esc(tg.link)+'" target="_blank" rel="noopener">添加到 Telegram（局域网）</a>'+(tg.externalLink?' <a class="linkbtn" href="'+esc(tg.externalLink)+'" target="_blank" rel="noopener">添加到 Telegram（外网）</a>':'')+'</p><p class="hint"><button type="button" id="tg-reveal" aria-controls="tg-value">显示密钥</button> <code id="tg-value" hidden></code> '+esc(tg.note||'')+'</p>'+egressRow('Telegram代理','Telegram 出口','<button type="button" id="tg-group-add">单独设置出口</button>')+wanRow('telegram')+'<p>外网主机：<code>'+esc(tg.publicHost||'尚未设置')+'</code></p><details><summary aria-label="修改 Telegram 外网地址">修改外网地址</summary><div class="toolbar"><input aria-label="Telegram 外网域名或 IP" id="tg-host" placeholder="公网域名或 IP，不含端口" style="max-width:440px"><button type="button" id="tg-host-save">保存外网地址</button></div></details>':'<h3>Telegram 代理</h3><p class="hint">Telegram MTProto 尚未部署。</p>');
+const reveal=$('tg-reveal');
+if(reveal){
+ const showSecret=on=>{
+  reveal.textContent=on?'隐藏密钥':'显示密钥';
+  reveal.setAttribute('aria-expanded',String(on));
+  $('tg-value').hidden=!on;$('tg-value').textContent=on?tg.secret:'';
+ };
+ showSecret(Date.now()<revealUntil);
+ reveal.onclick=()=>{
+  const on=$('tg-value').hidden;revealUntil=on?Date.now()+15000:0;showSecret(on);
+  if(on)setTimeout(()=>{if(Date.now()>=revealUntil&&$('tg-reveal')?.getAttribute('aria-expanded')==='true')$('tg-reveal').click()},15100)
+ };
+}
+const tgHost=$('tg-host');if(tgHost){if(!tgHost.closest('details').open)tgHost.value=tg.publicHost||'';$('tg-host-save').onclick=()=>run({action:'telegram-settings',publicHost:tgHost.value},$('tg-host-save'))}
 const tgAdd=$('tg-group-add');if(tgAdd)tgAdd.onclick=()=>run({action:'telegram-group'},tgAdd);
 
 const wa=state.whatsapp||{},ws=wa.status||{};
-$('proxy-whatsapp').innerHTML='<h3>WhatsApp 代理</h3><p><b>'+(wa.running?'运行中':'暂时不可用')+'</b> · 活动连接 '+(ws.active||0)+' · 成功连接 '+(ws.upstreamConnected||0)+'</p><p>局域网主机：<code>'+esc(wa.server)+'</code> · 聊天端口 <code>'+esc(wa.chatPort)+'</code> · 媒体端口 <code>'+esc(wa.mediaPort)+'</code></p><p>外网主机：<code>'+esc(wa.publicHost||'尚未设置')+'</code></p>'+egressRow('WhatsApp代理','WhatsApp 出口','')+wanRow('whatsapp')+'<p class="hint">WhatsApp → 设置 → 存储和数据 → 代理 → 设置代理；填写主机并在高级设置填写聊天和媒体端口，无需用户名、密码。仅代理聊天与媒体，不代理语音/视频通话。外网 IPv4 需要路由器转发两个 TCP 端口，IPv6 需要客户端支持 IPv6 并放行路由器防火墙。</p><details><summary aria-label="修改 WhatsApp 外网地址">修改外网地址</summary><div class="toolbar"><input aria-label="WhatsApp 外网域名或 IP" id="wa-host" placeholder="公网域名或 IP，不含端口" style="max-width:440px"><button type="button" id="wa-host-save">保存外网地址</button></div></details>'+(ws.lastError?'<p class="hint">最近连接错误：'+esc(ws.lastError)+'</p>':'');
-$('wa-host').value=wa.publicHost||'';$('wa-host-save').onclick=()=>run({action:'whatsapp-settings',publicHost:$('wa-host').value},$('wa-host-save'));
+serviceCard('proxy-whatsapp','<h3>WhatsApp 代理</h3><p><b>'+(wa.running?'运行中':'暂时不可用')+'</b> · 活动连接 '+(ws.active||0)+' · 成功连接 '+(ws.upstreamConnected||0)+'</p><p>局域网主机：<code>'+esc(wa.server)+'</code> · 聊天端口 <code>'+esc(wa.chatPort)+'</code> · 媒体端口 <code>'+esc(wa.mediaPort)+'</code></p><p>外网主机：<code>'+esc(wa.publicHost||'尚未设置')+'</code></p>'+egressRow('WhatsApp代理','WhatsApp 出口','')+wanRow('whatsapp')+'<p class="hint">WhatsApp → 设置 → 存储和数据 → 代理 → 设置代理；填写主机并在高级设置填写聊天和媒体端口，无需用户名、密码。仅代理聊天与媒体，不代理语音/视频通话。外网 IPv4 需要路由器转发两个 TCP 端口，IPv6 需要客户端支持 IPv6 并放行路由器防火墙。</p><details><summary aria-label="修改 WhatsApp 外网地址">修改外网地址</summary><div class="toolbar"><input aria-label="WhatsApp 外网域名或 IP" id="wa-host" placeholder="公网域名或 IP，不含端口" style="max-width:440px"><button type="button" id="wa-host-save">保存外网地址</button></div></details>'+(ws.lastError?'<p class="hint">最近连接错误：'+esc(ws.lastError)+'</p>':''));
+if(!$('wa-host').closest('details').open)$('wa-host').value=wa.publicHost||'';$('wa-host-save').onclick=()=>run({action:'whatsapp-settings',publicHost:$('wa-host').value},$('wa-host-save'));
 for(const el of document.querySelectorAll('[data-wan]'))el.onchange=()=>run({action:'wan-access',service:el.dataset.wan,enabled:el.checked},el);
 
 renderServiceHealth();
-$('proxy-connections').innerHTML='';for(const c of state.connections){const tr=document.createElement('tr');tr.innerHTML='<td>'+esc(c.host)+'</td><td>'+esc(c.network)+' / '+esc(c.chains.join(' → '))+'</td><td>'+bytes(c.upload)+' / '+bytes(c.download)+'</td>';const td=document.createElement('td'),b=document.createElement('button');b.type='button';b.textContent='断开';b.onclick=()=>run({action:'close',id:c.id},b);td.append(b);tr.append(td);$('proxy-connections').append(tr)}}
-async function refresh(silent=false,force=false){if(silent&&!force&&(busy||document.querySelector('#proxy-telegram > details[open],#proxy-whatsapp > details[open]')))return;try{state=await call('status');window.dispatchEvent(new CustomEvent('kindle:proxy-state',{detail:state}));$('proxy-mode').value=state.mode;const now=Date.now(),dt=last?(now-last.time)/1000:0,up=dt?Math.max(0,state.upload-last.up)/dt:0,down=dt?Math.max(0,state.download-last.down)/dt:0;last={time:now,up:state.upload,down:state.download};$('proxy-stats').innerHTML='<span>内核 '+esc(state.version)+'</span><span>连接 '+state.connectionCount+'</span><span>上传 '+bytes(state.upload)+' · '+bytes(up)+'/s</span><span>下载 '+bytes(state.download)+' · '+bytes(down)+'/s</span>';render();if(!silent)message('状态已更新 · '+new Date().toLocaleTimeString())}catch(e){message(e.message,true)}}
-async function run(data,button){busy++;if(button)button.disabled=true;message('正在执行，请稍候…');try{const result=await call('action',data);await refresh(true,true);message(result.queued?'已安排检测，后台会自动运行':result.delay!==undefined?'延迟 '+result.delay+' ms':result.tested!==undefined?'已测试 '+result.tested+' 个节点，可用 '+result.available+' 个':'操作成功')}catch(e){message(e.message,true)}finally{busy--;if(button)button.disabled=false;render()}}
+if(!$('connection-pause').checked){connectionRows=state.connections;connectionTotal=state.connectionCount;renderConnections()}
+}
+let connectionRows=[],connectionTotal=0,refreshSerial=0,inFlight=0,revealUntil=0;
+function renderConnections(){
+ const filter=$('connection-search').value.toLowerCase().trim();
+ const rows=connectionRows.filter(c=>[c.source,c.host,c.network,...c.chains].join(' ').toLowerCase().includes(filter));
+ $('connection-count').textContent='显示 '+rows.length+' / '+connectionTotal+(connectionTotal>connectionRows.length?' · 仅检索前 '+connectionRows.length+' 条':'');
+ const body=$('proxy-connections');body.replaceChildren();
+ if(!rows.length)body.innerHTML='<tr><td colspan="4">没有符合条件的连接</td></tr>';
+ for(const c of rows){
+  const tr=document.createElement('tr');
+  tr.innerHTML='<td>'+esc(c.source||'未知来源')+'<span class="feature-subline">'+esc(c.host)+'</span></td><td>'+esc(c.network)+' / '+esc(c.chains.join(' → '))+'</td><td>'+bytes(c.upload)+' / '+bytes(c.download)+'</td>';
+  const td=document.createElement('td'),b=document.createElement('button');
+  b.type='button';b.textContent='断开';b.disabled=busy>0;
+  b.onclick=()=>run({action:'close',id:c.id},b);td.append(b);tr.append(td);body.append(tr)
+ }
+}
+$('connection-search').oninput=renderConnections;
+$('connection-pause').onchange=()=>{if(!$('connection-pause').checked)refresh()};
+async function refresh(silent=false,force=false){if(!force&&(busy||(silent&&inFlight)))return;const serial=++refreshSerial;inFlight++;try{const next=await call('status');if(serial!==refreshSerial)return;state=next;window.dispatchEvent(new CustomEvent('kindle:proxy-state',{detail:state}));$('proxy-mode').value=state.mode;const now=Date.now(),dt=last?(now-last.time)/1000:0,up=dt?Math.max(0,state.upload-last.up)/dt:0,down=dt?Math.max(0,state.download-last.down)/dt:0;last={time:now,up:state.upload,down:state.download};$('proxy-stats').innerHTML='<span>内核 '+esc(state.version)+'</span><span>连接 '+state.connectionCount+'</span><span>上传 '+bytes(state.upload)+' · '+bytes(up)+'/s</span><span>下载 '+bytes(state.download)+' · '+bytes(down)+'/s</span>';render();if(!silent||$('proxy-message').dataset.error==='true')message('状态已更新 · '+new Date().toLocaleTimeString())}catch(e){if(serial===refreshSerial){message(e.message,true);window.dispatchEvent(new CustomEvent('kindle:proxy-error'))}return false}finally{inFlight--}}
+async function run(data,button){refreshSerial++;busy++;if(button)button.disabled=true;message('正在执行，请稍候…');try{const result=await call('action',data);
+if(['telegram-settings','whatsapp-settings'].includes(data.action)){
+ const input=$(data.action==='telegram-settings'?'tg-host':'wa-host');
+ if(input?.value===data.publicHost)input.closest('details').open=false;
+}
+if(await refresh(true,true)===false){message('操作已提交，但状态刷新失败，请稍后重试。',true);return}
+message(result.queued?'已安排检测，后台会自动运行':result.delay!==undefined?'延迟 '+result.delay+' ms':result.tested!==undefined?'已测试 '+result.tested+' 个节点，可用 '+result.available+' 个':'操作成功')}catch(e){message(e.message,true)}finally{busy--;if(button)button.disabled=false;render()}}
 $('proxy-mode').onchange=()=>run({action:'mode',mode:$('proxy-mode').value},$('proxy-mode'));$('proxy-refresh').onclick=()=>refresh();$('proxy-reload').onclick=()=>run({action:'reload'},$('proxy-reload'));$('proxy-search').oninput=render;$('proxy-sort').onchange=render;refresh();setInterval(()=>{if($('proxy-auto').checked&&!document.hidden)refresh(true)},5000);
 })();</script>'''

@@ -7,3 +7,5 @@ mtproto
 *.tar.gz
 __pycache__
 security-staging/
+test-artifacts/
+.taste-skill/

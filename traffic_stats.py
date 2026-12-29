@@ -60,12 +60,15 @@ class TrafficStore:
         added = 0
         valid_days = []
         with self.connect() as db:
+            # The worker can collect in a second process while taking a snapshot.
+            db.execute('BEGIN IMMEDIATE')
             for row in rows:
                 if not isinstance(row, dict):
                     continue
                 raw_client, day = str(row.get('client', 'unknown')), row.get('day', '')
                 try:
-                    date.fromisoformat(day)
+                    if date.fromisoformat(day).isoformat() != day:
+                        continue
                 except (TypeError, ValueError):
                     continue
                 if day > datetime.now(ZONE).date().isoformat() or day < '2020-01-01':
@@ -113,7 +116,7 @@ class TrafficStore:
             if db.execute('UPDATE clients SET label=? WHERE id=?', (label.strip(), client)).rowcount != 1:
                 raise ValueError('客户端不存在')
 
-    def summary(self, granularity='day', period=None, client=None):
+    def summary(self, granularity='day', period=None, client=None, service=None):
         now = datetime.now(ZONE).date()
         if granularity == 'day':
             start = date.fromisoformat((period or now.strftime('%Y-%m'))+'-01')
@@ -131,7 +134,13 @@ class TrafficStore:
         args = [start.isoformat(),end.isoformat()]
         if client:
             where += ' AND client=?';args.append(client)
+        if service is not None:
+            if service not in ('proxy', 'telegram', 'whatsapp'):
+                raise ValueError('未知的代理服务')
+            where += ' AND service=?'
+            args.append(service)
         with self.connect() as db:
+            db.execute('BEGIN')
             enabled = db.execute('SELECT value FROM metadata WHERE key="enabledAt"').fetchone()[0]
             series = [dict(x) for x in db.execute(f'SELECT {expr} AS bucket,SUM(upload) upload,SUM(download) download FROM daily WHERE {where} GROUP BY bucket ORDER BY bucket',args)]
             clients = [dict(x) for x in db.execute(f'SELECT d.client id,c.label,c.last_seen,SUM(d.upload) upload,SUM(d.download) download FROM daily d LEFT JOIN clients c ON c.id=d.client WHERE {where.replace("client=?","d.client=?")} GROUP BY d.client ORDER BY SUM(d.upload+d.download) DESC',args)]
@@ -140,11 +149,32 @@ class TrafficStore:
             for key, lower, upper in [('today',now,now+timedelta(days=1)),('month',now.replace(day=1),(now.replace(day=28)+timedelta(days=4)).replace(day=1)),('year',date(now.year,1,1),date(now.year+1,1,1))]:
                 row=db.execute('SELECT COALESCE(SUM(upload),0) upload,COALESCE(SUM(download),0) download FROM daily WHERE day>=? AND day<?',(lower.isoformat(),upper.isoformat())).fetchone();cards[key]=dict(row)
             totals = {'upload':sum(x['upload'] for x in series),'download':sum(x['download'] for x in series)}
-        return dict(enabledAt=enabled, timezone='Asia/Shanghai', granularity=granularity, period=period, series=series, clients=clients, services=services, totals=totals, cards=cards, collector=dict(_status))
+        return dict(enabledAt=enabled, timezone='Asia/Shanghai', granularity=granularity, period=period, service=service, series=series, clients=clients, services=services, totals=totals, cards=cards, collector=dict(_status))
+
+    def overview(self):
+        """Always use seven Shanghai calendar days, including month/year boundaries."""
+        today = datetime.now(ZONE).date()
+        days = [(today - timedelta(days=i)).isoformat() for i in reversed(range(7))]
+        with self.connect() as db:
+            db.execute('BEGIN')
+            rows = db.execute(
+                'SELECT day, SUM(upload) upload, SUM(download) download FROM daily '
+                'WHERE day BETWEEN ? AND ? GROUP BY day', (days[0], days[-1]))
+            samples = {r['day']: dict(r) for r in rows}
+            leaders = [dict(row) for row in db.execute(
+                'SELECT d.client id,c.label,SUM(d.upload + d.download) total FROM daily d '
+                'LEFT JOIN clients c ON c.id=d.client WHERE day=? GROUP BY d.client '
+                'ORDER BY total DESC, d.client LIMIT 4', (days[-1],))]
+        return {'days': [samples.get(day, {'day': day, 'upload': None, 'download': None}) for day in days],
+                'leaders': leaders, 'collector': dict(_status)}
 
     def backup(self, destination):
-        with self.connect() as source, sqlite3.connect(destination) as target:
-            source.backup(target)
+        with self.connect() as source:
+            target = sqlite3.connect(destination)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
 
 
 def _addresses(name):
@@ -155,27 +185,40 @@ def _addresses(name):
 
 
 def collect_once():
+    import fcntl
     import proxy_admin
+    # Serialize sampling as well as writes across the background collector
+    # and docker exec. A late, lower sample must not rebase newer cursors.
     with _collector_lock:
         store = TrafficStore()
-        relay_ips = _addresses('mtproto') | _addresses('nas-mtproto')
-        server_ips = _addresses(socket.gethostname())
-        errors = {}
+        fd = os.open(str(store.path)+'.collect.lock',
+                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
-            report = proxy_admin.api('/connections/clients', timeout=5)
-            store.ingest('mihomo', report, excluded=relay_ips, server_ips=server_ips)
-        except Exception as error:
-            errors['proxy'] = '代理内核计数暂不可用（'+type(error).__name__+'）'
-        try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open('http://mtproto:8766/status', timeout=5) as response:
-                report = json.load(response)['clientTraffic']
-            # The dashboard checks the real WhatsApp listeners from its own
-            # Docker address. Do not report those probes as a LAN client.
-            store.ingest('relay', report, excluded=server_ips)
-        except Exception as error:
-            errors['relay'] = 'TG/WhatsApp 计数暂不可用（'+type(error).__name__+'）'
-        _status.update(lastCollectedAt=datetime.now(ZONE).isoformat(), errors=errors)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _collect_locked(store, proxy_admin)
+        finally:
+            os.close(fd)
+
+
+def _collect_locked(store, proxy_admin):
+    relay_ips = _addresses('mtproto') | _addresses('nas-mtproto')
+    server_ips = _addresses(socket.gethostname())
+    errors = {}
+    try:
+        report = proxy_admin.api('/connections/clients', timeout=5)
+        store.ingest('mihomo', report, excluded=relay_ips, server_ips=server_ips)
+    except Exception as error:
+        errors['proxy'] = '代理内核计数暂不可用（'+type(error).__name__+'）'
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open('http://mtproto:8766/status', timeout=5) as response:
+            report = json.load(response)['clientTraffic']
+        # The dashboard checks the real WhatsApp listeners from its own
+        # Docker address. Do not report those probes as a LAN client.
+        store.ingest('relay', report, excluded=server_ips)
+    except Exception as error:
+        errors['relay'] = 'TG/WhatsApp 计数暂不可用（'+type(error).__name__+'）'
+    _status.update(lastCollectedAt=datetime.now(ZONE).isoformat(), errors=errors)
 
 
 def start():

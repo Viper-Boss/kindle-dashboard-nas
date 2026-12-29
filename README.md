@@ -49,7 +49,12 @@ docker compose up -d --build
 
 ## 管理界面
 
-后台采用深色侧边栏加浅色工作区，分为运行概览（状态横幅、实时流量）、代理节点（延迟条卡片）、连接服务（一键复制地址）、活动连接和系统设置；手机上自动变为底部标签栏。设计依据和验证范围见 [后台设计说明](docs/ADMIN-DESIGN.md)。
+运行概览集中显示三条代理线路、协议检测、磁盘空间、近七天流量和客户端排行。点击线路可切换到对应策略组，点击设备可查用量。手机使用折叠菜单。
 
+[后台设计与浏览器验证](docs/ADMIN-DESIGN.md) · [流量统计、选路、备份和升级](docs/history-and-upgrades.md)
 
-流量历史、每小时选路、组件升级与 GitHub 自动部署见 [使用说明](docs/history-and-upgrades.md)。
+## 镜像中的 Pillow
+
+针对 [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)，后台镜像在安装 Pillow 的同一层移除不使用的 ImageMath 封装及原生模块。两种架构都验证模块无法导入且能生成 Kindle 图片。直接用 pip 安装依赖的开发环境没有这项隔离。
+
+`scripts/audit_runtime.py` 核对两份清单。只有 Pillow 13.0.0 的这一条公告在没有可用修复版本时显示警告。出现修复版本、报告不完整或出现其他漏洞时，审计将阻止发布。升级 Pillow 时应同步复查镜像处理和审计规则。

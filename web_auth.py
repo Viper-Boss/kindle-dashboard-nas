@@ -1,5 +1,5 @@
 """HTML sign-in with revocable, opaque sessions; no browser authentication challenge."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import hmac
 from http.cookies import SimpleCookie, CookieError
@@ -131,7 +131,7 @@ def change_account(username, current_password, new_password, confirmation, peer)
 
 def export_account(destination):
     # Keep the account hash in private migrations, while requiring a fresh login.
-    with database() as source, sqlite3.connect(destination) as target:
+    with database() as source, closing(sqlite3.connect(destination)) as target, target:
         source.backup(target)
         target.execute('DELETE FROM sessions');target.execute('DELETE FROM attempts')
         target.commit();target.execute('VACUUM')

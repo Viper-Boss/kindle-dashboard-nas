@@ -16,7 +16,11 @@ COPY --from=fonts /usr/share/fonts /usr/share/fonts
 RUN python -m pip install --no-cache-dir --upgrade pip==26.2.2
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# CVE-2026-137940: the renderer never needs ImageMath. Exclude the
+# native operators and their wrapper from the same layer that installs PIL.
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -c "from pathlib import Path; import PIL; p=Path(PIL.__file__).parent; files=[p/'ImageMath.py',*p.glob('_imagingmath*.so'),*(p/'__pycache__').glob('ImageMath.*.pyc')]; [f.unlink() for f in files]" \
+    && python -c "import importlib.util as u; from PIL import Image, ImageFont, ImageDraw; assert all(u.find_spec('PIL.'+n) is None for n in ('ImageMath','_imagingmath'))"
 RUN python -m pip uninstall -y pip \
     && rm -rf /usr/local/lib/python3.15/ensurepip
 
@@ -28,6 +32,7 @@ RUN (apk add --no-cache 'sqlite-libs>=3.54.1-r1' || \
     && apk del --no-network --no-scripts busybox busybox-binsh ssl_client ca-certificates alpine-baselayout apk-tools musl-utils \
     && exec python -c "import pathlib,sqlite3,ssl; assert not pathlib.Path('/bin/busybox').exists(); assert ssl.create_default_context().cert_store_stats()['x509_ca']; sqlite3.connect(':memory:').execute('select 1')"
 
+COPY ui/ ./ui/
 COPY app.py proxy_admin.py admin_ui.py admin_extensions.py management.py maintenance.py traffic_stats.py web_auth.py service_watchdog.py ./
 
 EXPOSE 8787

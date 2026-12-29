@@ -71,6 +71,129 @@ class WatchdogTests(unittest.TestCase):
     def live_writes(self):
         return [x for x in self.core.writes if x[0] != sw.PROBE_GROUP]
 
+    def run_one_iteration(self):
+        self.engine.state['services']['telegram']['nextCheckAt'] = self.now + sw.INTERVAL
+        with patch.object(self.engine, 'ensure_channel'), \
+                patch.object(pa, 'whatsapp_info', return_value={'running': True}), \
+                patch.object(self.engine.wake, 'wait', side_effect=lambda _: self.engine.stop_event.set()):
+            self.engine.loop()
+        self.assertEqual(self.engine.state['engineError'], '')
+
+    def test_history_keeps_latest_sixty_samples_per_service_across_restart(self):
+        self.result['A'] = True
+        self.engine.check('whatsapp')
+        times = []
+        for _ in range(65):
+            self.now += sw.INTERVAL
+            times.append(self.now)
+            self.engine.check('telegram')
+        snapshot = self.engine.snapshot()['services']
+        history = snapshot['telegram']['history']
+        self.assertEqual([row['at'] for row in history], times[-60:])
+        self.assertEqual(len(snapshot['whatsapp']['history']), 1)
+        history[-1]['ok'] = False
+        self.engine.save()
+        restored = sw.Watchdog(self.store, self.core, self.engine.tester, lambda: self.now)
+        saved = restored.snapshot()['services']['telegram']['history']
+        self.assertEqual([row['at'] for row in saved], times[-60:])
+        self.assertTrue(all(row['ok'] and row['node'] == 'A' for row in saved))
+
+    def test_restore_discards_invalid_history_and_preserves_valid_samples(self):
+        sample = {'node': 'A', 'at': self.now, 'ok': False, 'ms': None, 'checks': [True, False]}
+        invalid = [None, 'old', {'ok': True}, {'at': 'yesterday', 'ok': False}, {'at': 1, 'ok': 1}]
+        self.store.write('service-health.json', {'services': {'whatsapp': {'history': invalid + [sample]}}})
+        restored = sw.Watchdog(self.store, self.core, self.engine.tester, lambda: self.now)
+        self.assertEqual(restored.snapshot()['services']['whatsapp']['history'], [sample])
+
+    def test_manual_change_during_live_probe_keeps_immediate_recheck_queued(self):
+        self.engine.check('whatsapp')
+        state = self.engine.state['services']['whatsapp']
+        previous = copy.deepcopy(state['history'])
+        self.engine.request('whatsapp')
+
+        def switch_during_probe():
+            pa.action({'action': 'select', 'group': sw.GROUPS['whatsapp'], 'node': 'B'})
+            return {'ok': True, 'checks': []}
+
+        self.engine.relay_tester = switch_during_probe
+        with patch.object(pa, 'api', self.core), patch.object(sw, '_engine', self.engine):
+            self.run_one_iteration()
+        self.assertEqual(self.live_writes(), [(sw.GROUPS['whatsapp'], 'B')])
+        self.assertEqual(self.engine.state['services']['telegram']['nextCheckAt'], self.now + sw.INTERVAL)
+        self.assertEqual(state['phase'], 'waiting')
+        self.assertEqual(state['nextCheckAt'], 0)
+        self.assertEqual(state['failures'], 0)
+        self.assertEqual(state['history'], previous)
+        for key in ('result', 'relayResult', 'candidateResult', 'node', 'lastCheckAt'):
+            self.assertIsNone(state.get(key), key)
+        self.engine.relay_tester = lambda: {'ok': True, 'checks': []}
+        self.engine.check('whatsapp')
+        self.assertEqual([r['node'] for r in state['history']], ['A', 'B'])
+
+    def test_late_probe_error_does_not_overwrite_user_pause(self):
+        def pause_during_probe():
+            self.engine.request('whatsapp', enabled=False)
+            raise TimeoutError('old route timed out')
+
+        self.engine.relay_tester = pause_during_probe
+        self.run_one_iteration()
+        state = self.engine.snapshot()['services']['whatsapp']
+        self.assertEqual(state['phase'], 'disabled')
+        self.assertEqual(state['history'], [])
+        self.assertEqual(self.live_writes(), [])
+
+    def test_manual_change_during_candidate_retest_discards_stale_result(self):
+        tester = self.engine.tester
+
+        def switch_during_retest(service):
+            result = tester(service)
+            if self.calls.count('B') == 2:
+                self.core.proxies[sw.GROUPS[service]]['now'] = 'C'
+                self.engine.manual_change(service)
+            return result
+
+        self.engine.tester = switch_during_retest
+        for _ in range(sw.FAILURES):
+            self.engine.check('telegram')
+        state = self.engine.state['services']['telegram']
+        self.assertEqual(self.core.proxies[sw.GROUPS['telegram']]['now'], 'C')
+        self.assertEqual(self.live_writes(), [])
+        self.assertEqual(state['phase'], 'waiting')
+        self.assertIsNone(state.get('candidateResult'))
+        self.assertEqual([r['node'] for r in state['history']], ['A'] * sw.FAILURES)
+
+    def test_hourly_summary_uses_latest_target_sample_and_separates_timeout_from_untested(self):
+        url = 'https://example.org/health'
+        group = {'name': '自动选择', 'interval': 3600, 'url': url, 'lazy': False}
+        root = Path(self.temp.name)
+        (root / 'config.yaml').write_text(json.dumps({'proxy-groups': [group]}), encoding='utf-8')
+        auto = {'all': list('ABCDEF'), 'now': 'A'}
+        stamp = '2026-12-28T12:00:00+08:00'
+        proxies = {'自动选择': auto, '数据屏代理': {'now': '自动选择'},
+                   'A': {'history': [{'delay': 1}], 'extra': {url: {'history': [
+                       {'delay': 2}, {'delay': 0, 'time': stamp}]}}},
+                   'B': {'history': [{'delay': 1}, {'delay': 42}]},
+                   'C': {'history': [{'delay': 18}]},
+                   'D': {'history': [{'delay': 18}]},
+                   'E': {'history': [{'delay': 80}]}}
+        with patch.object(pa, 'ROOT', root):
+            result = sw.hourly_summary(proxies)
+            self.assertEqual(result['interval'], 3600)
+            self.assertFalse(result['lazy'])
+            self.assertTrue(result['generalFollowsAuto'])
+            self.assertEqual((result['total'], result['tested'], result['available']), (6, 5, 4))
+            self.assertEqual(result['latestSampleAt'], stamp)
+            self.assertEqual(result['fastest'], [{'node': 'C', 'ms': 18}, {'node': 'D', 'ms': 18},
+                                                 {'node': 'B', 'ms': 42}])
+            self.assertEqual(result['currentDelay'], 0)
+            auto['now'] = 'F'
+            self.assertIsNone(sw.hourly_summary(proxies)['currentDelay'])
+            auto['now'] = 'E'
+            proxies['数据屏代理']['now'] = 'B'
+            result = sw.hourly_summary(proxies)
+            self.assertEqual(result['currentDelay'], 80)
+            self.assertFalse(result['generalFollowsAuto'])
+
     def test_three_failures_and_two_candidate_successes_then_only_affected_sessions_close(self):
         self.engine.check('whatsapp')
         self.engine.check('whatsapp')
@@ -107,18 +230,26 @@ class WatchdogTests(unittest.TestCase):
         state = self.engine.state['services']['whatsapp']
         self.assertEqual(state['phase'], 'relay-error')
         self.assertEqual(state['relayResult']['checks'][0]['detail'], 'media failed')
+        self.assertTrue(state['result']['ok'])
+        self.assertEqual([row['ok'] for row in state['history']], [False] * 3)
         self.assertEqual(self.live_writes(), [])
 
     def test_whatsapp_switch_waits_for_new_live_path_verification(self):
-        self.engine.relay_tester = lambda: {'ok': False, 'checks': []}
+        self.engine.relay_tester = lambda: {'ok': False, 'durationMs': 222,
+                                           'checks': [{'ok': True}, {'ok': False, 'detail': 'media failed'}]}
         for _ in range(3):
             self.engine.check('whatsapp')
         state = self.engine.state['services']['whatsapp']
         self.assertEqual(self.live_writes(), [(sw.GROUPS['whatsapp'], 'B')])
         self.assertEqual(state['phase'], 'waiting')
+        self.assertEqual(self.calls, ['A', 'A', 'A', 'B', 'B'])
+        self.assertEqual(state['history'], [{'node': 'A', 'at': self.now, 'ms': 222,
+                                             'ok': False, 'checks': [True, False]}] * 3)
         self.engine.relay_tester = lambda: {'ok': True, 'checks': []}
         self.engine.check('whatsapp')
         self.assertEqual(state['phase'], 'healthy')
+        self.assertEqual([r['node'] for r in state['history']], ['A', 'A', 'A', 'B'])
+        self.assertTrue(state['history'][-1]['ok'])
 
     def test_switch_with_no_active_sessions_does_not_report_cleanup_failure(self):
         original = self.engine.api
@@ -204,6 +335,7 @@ class WatchdogTests(unittest.TestCase):
         with self.assertRaises(sw.InfrastructureError):
             self.engine.check('whatsapp')
         self.assertEqual(self.engine.state['services']['whatsapp']['failures'], 0)
+        self.assertEqual(self.engine.state['services']['whatsapp']['history'], [])
         self.assertEqual(self.live_writes(), [])
 
     def test_disabled_policy_and_corrupt_policy_never_switch(self):

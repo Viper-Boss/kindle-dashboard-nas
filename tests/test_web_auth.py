@@ -1,3 +1,4 @@
+from contextlib import closing
 import http.client
 import json
 import os
@@ -32,7 +33,7 @@ class WebLoginTests(unittest.TestCase):
         self.assertEqual(age,7*86400)
         headers={'Cookie':web_auth.COOKIE+'='+token}
         self.assertEqual(web_auth.session_user(headers)['username'],'管理员')
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             saved=db.execute('SELECT token FROM sessions').fetchone()[0]
         self.assertNotEqual(saved,token);self.assertEqual(len(saved),64)
         web_auth.logout(headers); self.assertIsNone(web_auth.session_user(headers))
@@ -64,7 +65,7 @@ class WebLoginTests(unittest.TestCase):
         self.assertIsNone(web_auth.session_user(headers))
         self.assertFalse(web_auth.credentials_valid('管理员','test-password-秘密'))
         self.assertTrue(web_auth.credentials_valid('新管理员','new-password-12345'))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             saved=db.execute('SELECT digest,salt FROM account').fetchone()
         self.assertNotIn('new-password',repr(saved))
 
@@ -73,12 +74,24 @@ class WebLoginTests(unittest.TestCase):
         self.assertTrue(web_auth.credentials_valid('new-admin','test-password-秘密'))
         web_auth.login('new-admin','test-password-秘密','local')
         destination=Path(self.temp.name)/'migration.sqlite3';web_auth.export_account(destination)
-        with sqlite3.connect(destination) as db:
+        with closing(sqlite3.connect(destination)) as db, db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM sessions').fetchone()[0],0)
             self.assertEqual(db.execute('SELECT username FROM account').fetchone()[0],'new-admin')
         web_auth.reset_to_environment()
         self.assertTrue(web_auth.credentials_valid('管理员','test-password-秘密'))
         self.assertFalse(web_auth.credentials_valid('new-admin','test-password-秘密'))
+
+    def test_failed_account_export_closes_destination(self):
+        target = sqlite3.connect(':memory:')
+        self.addCleanup(target.close)
+        with patch.object(web_auth, 'database') as database, \
+                patch.object(web_auth.sqlite3, 'connect', return_value=target):
+            source = database.return_value.__enter__.return_value
+            source.backup.side_effect = sqlite3.OperationalError('backup interrupted')
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'backup interrupted'):
+                web_auth.export_account(Path(self.temp.name) / 'interrupted.sqlite3')
+        with self.assertRaises(sqlite3.ProgrammingError):
+            target.execute('SELECT 1')
 
     def test_account_validation_does_not_change_credentials(self):
         for username,password,confirmation in [('bad name','long-password-123','long-password-123'),('admin','short','short'),('admin','long-password-123','different')]:

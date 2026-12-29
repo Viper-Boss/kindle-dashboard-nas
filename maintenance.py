@@ -21,6 +21,36 @@ _cache_at = 0
 _cache_lock = threading.Lock()
 _log_lock = threading.Lock()
 MEBIBYTE = 1024*1024
+GIB = 1024 * MEBIBYTE
+# The previous full ARM64 builds left several GiB of intermediate images.
+WARNING_FREE = 20 * GIB
+BUILD_FREE = 12 * GIB
+APPLY_FREE = 4 * GIB
+SNAPSHOT_FREE = 128 * MEBIBYTE
+_queue_lock = threading.Lock()
+
+
+def storage_status(root=None):
+    """Measure available blocks on the data volume, never the container overlay."""
+    try:
+        v = os.statvfs(DATA_ROOT if root is None else root)
+        total, available = v.f_blocks * v.f_frsize, v.f_bavail * v.f_frsize
+        if total <= 0 or not 0 <= available <= total:
+            raise ValueError('无效的文件系统容量')
+        level = 'critical' if available < BUILD_FREE else 'warning' if available < WARNING_FREE else 'ok'
+    except (OSError, ValueError, AttributeError):
+        total, available, level = None, None, 'unknown'
+    return {'totalBytes':total, 'availableBytes':available, 'level':level,
+            'warningBytes':WARNING_FREE, 'buildBytes':BUILD_FREE, 'snapshotBytes':SNAPSHOT_FREE}
+
+
+def require_space(root, minimum):
+    available = storage_status(root)['availableBytes']
+    if available is None:
+        raise RuntimeError('无法核实数据卷空间，已暂停操作')
+    if available < minimum:
+        raise RuntimeError(f'数据卷剩余 {available/GIB:.2f} GiB，本步至少需要 {minimum/GIB:g} GiB，已暂停操作')
+
 
 
 class SharedStore:
@@ -77,6 +107,7 @@ class SharedStore:
             fd = os.open(temporary, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600, dir_fd=directory)
             try:
                 with os.fdopen(fd,'wb') as stream:
+                    os.fchmod(stream.fileno(), 0o600)
                     stream.write(raw);stream.flush();os.fsync(stream.fileno())
                 os.replace(temporary,name,src_dir_fd=directory,dst_dir_fd=directory)
             finally:
@@ -177,7 +208,10 @@ def latest_release():
     for run in runs:
         if 'codeql' in run.get('path','').lower() and run.get('head_sha')==sha:
             ready=ready and run.get('conclusion')=='success'
-    return {'commit':sha,'tree':commit['commit']['tree']['sha'],
+    checks = security[:1] + [r for r in runs if 'codeql' in r.get('path','').lower() and r.get('head_sha') == sha]
+    failed = any(r.get('conclusion') not in (None, 'success') for r in checks)
+    return {'checkState': 'passed' if ready else 'failed' if failed else 'pending',
+            'checkedAt':utc_now(), 'commit':sha,'tree':commit['commit']['tree']['sha'],
             'message':commit['commit']['message'].split('\n')[0][:240],
             'date':commit['commit']['committer']['date'],'ready':ready,
             'url':'https://github.com/'+REPOSITORY+'/commit/'+sha}
@@ -205,11 +239,23 @@ def set_auto_sync(enabled):
     return settings()
 
 
+def worker_connected(state):
+    try:
+        return 0 <= time.time() - float(state.get('heartbeat', 0)) < 90
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return False
+
+
 def enqueue(kind, policy=None):
-    if kind not in ('upgrade','rollback','logs'):raise ValueError('不支持的维护操作')
+    with _queue_lock:
+        return _enqueue(kind, policy)
+
+
+def _enqueue(kind, policy):
+    if kind not in ('upgrade','rollback','logs','snapshot'):raise ValueError('不支持的维护操作')
     store=SharedStore();state=store.read('status.json',{})
     if state.get('busy'):raise ValueError('已有升级任务正在运行')
-    if time.time()-float(state.get('heartbeat',0))>90:
+    if not worker_connected(state):
         raise ValueError('NAS 升级服务未连接')
     for name in store.names('jobs'):
         item=store.read(name,{},'jobs')
@@ -233,15 +279,22 @@ def log_settings(root=None):
     return validate_log_settings(SharedStore(root).read('log-settings.json',{'enabled':True,'maxMB':100}))
 
 
+def overview():
+    store = SharedStore()
+    worker = store.read('status.json', {})
+    worker['connected'] = worker_connected(worker)
+    return {'worker':worker, 'storage':storage_status(), 'commit':deployment()['commit']}
+
+
 def status():
-    store=SharedStore();worker=store.read('status.json',{})
-    worker['connected']=time.time()-float(worker.get('heartbeat',0))<90
+    store = SharedStore()
+    info = overview()
     jobs=[]
     for name in store.names('jobs'):
         item=store.read(name,{},'jobs')
         if isinstance(item,dict):jobs.append(item)
     jobs=sorted(jobs,key=lambda x:x.get('requestedAt',''),reverse=True)[:10]
-    return {'worker':worker,'settings':settings(),'jobs':jobs,'current':deployment(),
+    return {**info,'settings':settings(),'jobs':jobs,'current':deployment(),
             'latest':store.read('latest.json'), 'components':components(),'logSettings':log_settings()}
 
 

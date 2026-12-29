@@ -217,6 +217,7 @@ class Watchdog:
         self.api, self.tester, self.clock = api or pa.api, tester or probe, clock or time.time
         self.relay_tester = relay_tester
         self.lock = threading.RLock()
+        self.requests = {service: 0 for service in GROUPS}
         self.stop_event, self.wake = threading.Event(), threading.Event()
         saved = self.store.read('service-health.json', {}) or {}
         self.state = {'services': {}, 'events': saved.get('events', [])[:40], 'engineError': '',
@@ -225,6 +226,9 @@ class Watchdog:
             previous = (saved.get('services') or {}).get(service, {})
             self.state['services'][service] = {
                 'phase': 'waiting', 'failures': 0, 'lastSwitchAt': previous.get('lastSwitchAt', 0),
+                'history': [sample for sample in (previous.get('history') or [])[-60:]
+                            if isinstance(sample, dict) and type(sample.get('ok')) is bool
+                            and type(sample.get('at')) in (float, int)],
                 'lastGoodNodes': previous.get('lastGoodNodes', [])[:8], 'generation': 0,
                 'candidateCursor': 0, 'nextCheckAt': self.clock()}
 
@@ -260,13 +264,19 @@ class Watchdog:
                 self.store.write('service-policy.json', policy)
                 self.state['services'][service]['generation'] += 1
                 self.state['services'][service].update(phase='waiting' if enabled else 'disabled', testingNode=None)
+            self.requests[service] += 1
             self.state['services'][service]['nextCheckAt'] = 0
             self.wake.set()
 
     def manual_change(self, service):
         with self.lock:
             state = self.state['services'][service]
-            state.update(generation=state['generation'] + 1, failures=0, nextCheckAt=0)
+            state.update(generation=state['generation'] + 1, failures=0, nextCheckAt=0,
+                         candidateIndex=0, candidateTotal=0, candidateCursor=0,
+                         phase='waiting', reason='已手动换线，等待复查', testingNode=None)
+            self.requests[service] += 1
+            for key in ('node','result','relayResult','lastCheckAt','candidateResult'):
+                state.pop(key, None)
             self.wake.set()
 
     def event(self, service, kind, **values):
@@ -315,6 +325,8 @@ class Watchdog:
         if not current:
             raise RuntimeError('当前服务没有可检测的代理节点')
         with self.lock:
+            if state['generation'] != generation:
+                return
             if state.get('node') != current:
                 state.update(node=current, failures=0, candidateCursor=0)
             state.update(candidateIndex=0, candidateTotal=0)
@@ -327,7 +339,15 @@ class Watchdog:
         with self.lock:
             if state['generation'] != generation:
                 return
-            state.update(result=result, lastCheckAt=self.clock(), testingNode=None)
+            # Count only the original route, never the isolated candidate probes.
+            # A failed live WhatsApp path remains visible even when isolation succeeds.
+            observed = live or result
+            sample = {'at': self.clock(), 'ok': observed['ok'],
+                      'ms': observed.get('durationMs'), 'node': current,
+                      'checks': [bool(c.get('ok')) for c in observed.get('checks', [])]}
+            state['history'].append(sample)
+            del state['history'][:-60]
+            state.update(result=result, lastCheckAt=sample['at'], testingNode=None)
             state['failures'] = 0 if result['ok'] else state['failures'] + 1
             if live:
                 state['relayResult'] = live
@@ -358,12 +378,16 @@ class Watchdog:
             first = self.check_node(service, name, generation)
             second = self.check_node(service, name, generation) if first['ok'] else first
             with self.lock:
+                if state['generation'] != generation:
+                    return
                 state['candidateResult'] = dict(node=name, **second)
                 state['candidateCursor'] += 1
             if first['ok'] and second['ok']:
                 self.commit(service, obj['now'], name, generation)
                 return
         with self.lock:
+            if state['generation'] != generation:
+                return
             state.update(phase='unavailable', testingNode=None,
                          reason='本轮未找到通过复测的备用节点，保留原出口，下轮继续寻找')
         self.event(service, 'no-candidate', node=current)
@@ -428,7 +452,9 @@ class Watchdog:
                         if self.stop_event.is_set():
                             break
                         with self.lock:
-                            due = self.state['services'][service]['nextCheckAt'] <= self.clock()
+                            request_id = self.requests[service]
+                            previous_due = self.state['services'][service]['nextCheckAt']
+                            due = previous_due <= self.clock()
                         if due:
                             try:
                                 self.check(service)
@@ -436,10 +462,13 @@ class Watchdog:
                                 pass
                             except Exception as e:
                                 with self.lock:
-                                    self.state['services'][service].update(phase='error', reason=str(e)[:180])
+                                    if request_id == self.requests[service]:
+                                        self.state['services'][service].update(phase='error', reason=str(e)[:180])
                             finally:
                                 with self.lock:
-                                    self.state['services'][service]['nextCheckAt'] = self.clock() + INTERVAL
+                                    state = self.state['services'][service]
+                                    if request_id == self.requests[service]:
+                                        state['nextCheckAt'] = self.clock() + INTERVAL
                                 self.save()
             except Exception as e:
                 with self.lock:
@@ -495,6 +524,8 @@ def hourly_summary(proxies):
             history = (obj.get('extra', {}).get(url) or {}).get('history') or obj.get('history') or []
             records.append(history[-1] if history else {})
         times = [r.get('time') for r in records if r.get('time')]
+        ranked = sorted((r['delay'], name) for r,name in zip(records, current.get('all', []))
+                        if (r.get('delay') or 0) > 0)
         return {'interval': group.get('interval'), 'lazy': group.get('lazy', True),
                 'timeout': group.get('timeout', 5000), 'tolerance': group.get('tolerance', 0),
                 'url': url, 'expectedStatus': current.get('expectedStatus'),
@@ -502,6 +533,9 @@ def hourly_summary(proxies):
                 'tested': sum('delay' in r for r in records),
                 'available': sum((r.get('delay') or 0) > 0 for r in records),
                 'latestSampleAt': max(times) if times else None,
+                'fastest': [{'node':n, 'ms':ms} for ms,n in ranked[:3]],
+                'currentDelay': next((r.get('delay') for r,n in zip(records, current.get('all', []))
+                                      if n == current.get('now')), None),
                 'generalFollowsAuto': proxies.get('数据屏代理', {}).get('now') == '自动选择'}
     except Exception:
         return {'error': '无法读取自动测速规则'}

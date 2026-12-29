@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 import importlib.util
 import json
@@ -57,7 +58,9 @@ class MaintenanceTests(unittest.TestCase):
     def test_github_permission_and_rate_limit_failures_are_not_retried(self):
         import urllib.error
         with patch.object(maintenance.urllib.request,'build_opener') as opener,patch.object(maintenance.urllib.request,'urlopen') as proxy:
-            opener.return_value.open.side_effect=urllib.error.HTTPError('https://api.github.com',403,'rate limit',{},None)
+            failure = urllib.error.HTTPError('https://api.github.com', 403, 'rate limit', {}, None)
+            self.addCleanup(failure.close)
+            opener.return_value.open.side_effect = failure
             with self.assertRaises(urllib.error.HTTPError):maintenance.open_url('https://api.github.com/anything')
             proxy.assert_not_called()
 
@@ -277,7 +280,7 @@ class WorkerInputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ):
             root=Path(folder);project=root/'project';(project/'data').mkdir(parents=True);(project/'.env').write_text('ADMIN_PASSWORD=test-password\n')
             (project/'app.py').write_text('new-app')
-            with sqlite3.connect(project/'data/auth.sqlite3') as db:
+            with closing(sqlite3.connect(project/'data/auth.sqlite3')) as db, db:
                 db.execute('CREATE TABLE account(id INTEGER PRIMARY KEY)');db.execute('INSERT INTO account VALUES(1)')
             worker=module.Worker(project,root/'private',maintenance)
             backup=worker.state/'backups/old';(backup/'source').mkdir(parents=True)

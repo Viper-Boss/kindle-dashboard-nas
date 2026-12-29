@@ -29,10 +29,18 @@ def handle(handler, authorized):
             body=json.loads(handler.rfile.read(length))
             if not isinstance(body,dict):raise ValueError('请求格式无效')
         path=parsed.path
-        if handler.command=='GET' and path in ('/admin/traffic/status','/admin/traffic/export'):
+        if handler.command=='GET' and path=='/admin/maintenance/overview':
+            # Keep capacity and upgrade state available during core or database outages.
+            data = maintenance.overview()
+            try:
+                data['traffic'] = traffic_stats.TrafficStore().overview()
+            except (OSError, traffic_stats.sqlite3.Error):
+                data['traffic'] = None
+            respond(200, data)
+        elif handler.command=='GET' and path in ('/admin/traffic/status','/admin/traffic/export'):
             query=urllib.parse.parse_qs(parsed.query)
             get=lambda key,default=None:query.get(key,[default])[0]
-            data=traffic_stats.TrafficStore().summary(get('granularity','day'),get('period'),get('client'))
+            data=traffic_stats.TrafficStore().summary(get('granularity','day'),get('period'),get('client'),get('service'))
             if path.endswith('/status'):respond(200,data)
             else:
                 clients=get('kind')=='clients';rows=data['clients'] if clients else data['series']
